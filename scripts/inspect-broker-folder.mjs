@@ -1,18 +1,22 @@
 import fs from "node:fs/promises";
 import path from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadCompany, parseArgs, slugify } from "./lib.mjs";
 import { parseVCard } from "./vcard-parser.mjs";
 
 const ignoredRootDirs = new Set([".git", ".github", "node_modules", "dist", "assets", "config", "data", "src", "scripts", "tests", "tools", "logs", "outputs", "_archive"]);
 const args = parseArgs(process.argv.slice(2));
 const folderArg = args.folder || args.BrokerFolder;
+const isMain = process.argv[1] ? import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href : false;
 
-if (!folderArg) fail("Použitie: npm run inspect-broker -- --folder \"cesta-k-priecinku\"");
+if (isMain && !folderArg) fail("Použitie: npm run inspect-broker -- --folder \"cesta-k-priecinku\"");
 
-try {
-  console.log(JSON.stringify(await inspectBrokerFolder(folderArg), null, 2));
-} catch (error) {
-  fail(error.message);
+if (isMain) {
+  try {
+    console.log(JSON.stringify(await inspectBrokerFolder(folderArg), null, 2));
+  } catch (error) {
+    fail(error.message);
+  }
 }
 
 export async function inspectBrokerFolder(folderArg) {

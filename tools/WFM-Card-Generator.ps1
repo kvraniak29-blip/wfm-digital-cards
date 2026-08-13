@@ -12,9 +12,14 @@ param(
     [switch]$GuiPhotoPositionSelfTest,
     [switch]$PublishPlanSelfTest,
     [switch]$PublishWorktreeIsolationSelfTest,
+    [switch]$BatchDiscoverySelfTest,
+    [switch]$BatchAllowlistSelfTest,
+    [switch]$BatchResultFileSelfTest,
     [switch]$PublicPreview404SelfTest,
+    [string]$BatchFolder,
     [string]$OverrideFile,
     [string]$ResultFile,
+    [switch]$SkipInvalid,
     [switch]$SkipImportTests
 )
 
@@ -36,6 +41,8 @@ $script:GenerationResultFile = $null
 $script:GenerationOverrideFile = $null
 $script:CurrentPublishMode = $false
 $script:GuiSelfTestSkipImportTests = $false
+$script:LastBatchFolder = ''
+$script:LastBatchScan = $null
 
 function Write-Log {
     param([string]$Message)
@@ -70,11 +77,14 @@ function Write-ResultFile {
         [string]$PrUrl = '',
         [string]$HeadSha = '',
         [string]$MergeSha = '',
-        [string]$WorkflowRunUrl = ''
+        [string]$WorkflowRunUrl = '',
+        [string]$Mode = 'SINGLE',
+        [object]$Batch
     )
 
     $result = [ordered]@{
         status = $Status
+        mode = $Mode
         slug = $Slug
         published = $Published
         message = $Message
@@ -88,6 +98,11 @@ function Write-ResultFile {
         mergeSha = $MergeSha
         workflowRunUrl = $WorkflowRunUrl
         logFile = $LogFile
+    }
+    if ($Batch) {
+        foreach ($name in @('total','new','updated','skipped','invalid','published','brokers')) {
+            if ($Batch.PSObject.Properties.Name -contains $name) { $result[$name] = $Batch.$name }
+        }
     }
     $json = ($result | ConvertTo-Json -Depth 5)
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
@@ -478,6 +493,15 @@ function Get-PublishAllowedPaths {
     )
 }
 
+function Get-PublishAllowedPathsForSlugs {
+    param([Parameter(Mandatory)][string[]]$Slugs)
+    $paths = New-Object 'System.Collections.Generic.List[string]'
+    foreach ($slug in $Slugs) {
+        foreach ($path in (Get-PublishAllowedPaths $slug)) { [void]$paths.Add($path) }
+    }
+    return $paths.ToArray()
+}
+
 function Get-PublicBrokerUrl {
     param([Parameter(Mandatory)][string]$Slug)
     return "https://kvraniak29-blip.github.io/wfm-digital-cards/$Slug/"
@@ -500,11 +524,13 @@ function Get-PublishPlan {
 function Assert-PublishPathsOnly {
     param(
         [Parameter(Mandatory)][string]$RepoRoot,
-        [Parameter(Mandatory)][string]$Slug
+        [string]$Slug,
+        [string[]]$Slugs
     )
 
+    if (-not $Slugs -or $Slugs.Count -eq 0) { $Slugs = @($Slug) }
     $allowed = New-Object 'System.Collections.Generic.HashSet[string]'
-    foreach ($path in (Get-PublishAllowedPaths $Slug)) { [void]$allowed.Add($path) }
+    foreach ($path in (Get-PublishAllowedPathsForSlugs $Slugs)) { [void]$allowed.Add($path) }
     $status = Invoke-CommandInDirectory $RepoRoot 'git.exe' @('-c', 'core.quotepath=false', 'status', '--porcelain=v1', '--untracked-files=all')
     $lines = @($status -split "`r?`n" | Where-Object { $_.Trim() })
     foreach ($line in $lines) {
@@ -512,6 +538,28 @@ function Assert-PublishPathsOnly {
         if ($relative -match ' -> ') { $relative = ($relative -split ' -> ')[1] }
         if (-not $allowed.Contains($relative)) {
             throw "Publikačný worktree obsahuje nepovolenú cestu: $relative"
+        }
+    }
+}
+
+function Assert-PublishDiffOnly {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string[]]$Slugs,
+        [switch]$Cached
+    )
+
+    $allowed = New-Object 'System.Collections.Generic.HashSet[string]'
+    foreach ($path in (Get-PublishAllowedPathsForSlugs $Slugs)) { [void]$allowed.Add($path) }
+    $args = @('-c', 'core.quotepath=false', 'diff', '--name-status')
+    if ($Cached) { $args = @('-c', 'core.quotepath=false', 'diff', '--cached', '--name-status') }
+    $diff = Invoke-CommandInDirectory $RepoRoot 'git.exe' $args
+    $lines = @($diff -split "`r?`n" | Where-Object { $_.Trim() })
+    foreach ($line in $lines) {
+        $parts = @($line -split "\s+" | Where-Object { $_ })
+        $relative = $parts[$parts.Count - 1].Trim().Replace('\','/')
+        if (-not $allowed.Contains($relative)) {
+            throw "Git diff obsahuje nepovolenú cestu: $relative"
         }
     }
 }
@@ -529,6 +577,45 @@ function Copy-PublishFilesToWorktree {
         New-Item -ItemType Directory -Path $destinationFolder -Force | Out-Null
         Copy-Item -LiteralPath $source -Destination $destination -Force
     }
+}
+
+function Invoke-BatchBrokerTool {
+    param(
+        [Parameter(Mandatory)][string]$WorkingDirectory,
+        [Parameter(Mandatory)][string[]]$Arguments
+    )
+    $json = Invoke-CommandInDirectory $WorkingDirectory (Get-NodeExe) (@('scripts/batch-brokers.mjs') + $Arguments)
+    return ($json | ConvertFrom-Json)
+}
+
+function Get-BatchScan {
+    param([Parameter(Mandatory)][string]$Folder)
+    return Invoke-BatchBrokerTool -WorkingDirectory $ProjectRoot -Arguments @('scan', '--folder', $Folder)
+}
+
+function Get-BatchPublishItems {
+    param(
+        [Parameter(Mandatory)]$Scan,
+        [bool]$SkipInvalid = $false
+    )
+    $invalid = @($Scan.brokers | Where-Object { $_.classification -eq 'INVALID' })
+    if ($invalid.Count -gt 0 -and -not $SkipInvalid) {
+        throw "Hromadné publikovanie bolo zastavené. Opravte $($invalid.Count) chybný priečinok."
+    }
+    return @($Scan.brokers | Where-Object { $_.classification -eq 'NOT_PUBLISHED' -or $_.classification -eq 'PUBLISHED_OUTDATED' -or $_.classification -eq 'PUBLISHED_BROKEN' })
+}
+
+function Test-BuildContainsBrokers {
+    param(
+        [Parameter(Mandatory)][string]$RepoRoot,
+        [Parameter(Mandatory)][string[]]$Slugs
+    )
+    foreach ($slug in $Slugs) { Test-BuildContainsBroker -RepoRoot $RepoRoot -Slug $slug }
+}
+
+function Test-PublicCards {
+    param([Parameter(Mandatory)][string[]]$Slugs)
+    foreach ($slug in $Slugs) { Test-PublicCard -Slug $slug }
 }
 
 function Get-BrokerFromCanonicalJson {
@@ -656,10 +743,11 @@ function Get-PublicPreviewMessage {
     return "FAIL Verejná URL nevrátila HTTP 200. Status=$StatusCode"
 }
 
-function Invoke-IsolatedPublish {
+function Invoke-IsolatedPublishCore {
     param(
-        [Parameter(Mandatory)][string]$Slug,
-        [Parameter(Mandatory)][string]$DisplayName
+        [Parameter(Mandatory)][object[]]$Items,
+        [Parameter(Mandatory)][string]$Mode,
+        [string]$SourceParentFolder
     )
 
     $phase = 'PREFLIGHT'
@@ -670,12 +758,19 @@ function Invoke-IsolatedPublish {
     $headSha = ''
     $mergeSha = ''
     $workflowUrl = ''
+    $itemsList = @($Items)
+    if ($itemsList.Count -eq 0) { throw 'Nie je čo publikovať.' }
+    $slugs = @($itemsList | ForEach-Object { [string]$_.slug })
+    $isBatch = $Mode -eq 'BATCH'
     $beforeStatus = (Invoke-ProjectCommand 'git.exe' @('-c', 'core.quotepath=false', 'status', '--porcelain=v1'))
     $beforeBranch = Get-CurrentGitBranch
-    Write-Log "PUBLISH originalBranch=$beforeBranch"
+    Write-Log "PUBLISH mode=$Mode originalBranch=$beforeBranch slugs=$($slugs -join ',')"
     Write-Log "PUBLISH originalStatus=$beforeStatus"
     try {
-        $plan = Get-PublishPlan $Slug
+        $plans = @()
+        if (-not $isBatch) {
+            foreach ($item in $itemsList) { $plans += Get-PublishPlan ([string]$item.slug) }
+        }
         foreach ($tool in @('git.exe', 'gh.exe', (Get-NodeExe), (Get-NpmExe))) {
             Get-Command $tool -ErrorAction Stop | Out-Null
         }
@@ -683,15 +778,21 @@ function Invoke-IsolatedPublish {
         $phase = 'WORKTREE'
         Invoke-ProjectCommand 'git.exe' @('fetch', 'origin', 'main') | Out-Null
         $timestamp = Get-Date -Format 'yyyyMMdd-HHmmss'
-        $safeSlug = $Slug -replace '[^a-zA-Z0-9-]', '-'
-        $publishBranch = "publish/$safeSlug-$timestamp"
+        $branchPart = if ($isBatch) { "batch" } else { ($slugs[0] -replace '[^a-zA-Z0-9-]', '-') }
+        $publishBranch = "publish/$branchPart-$timestamp"
         $worktreeRoot = Join-Path $ProjectRoot 'work\publish-worktrees'
         New-Item -ItemType Directory -Path $worktreeRoot -Force | Out-Null
-        $worktree = Join-Path $worktreeRoot "$safeSlug-$timestamp"
+        $worktree = Join-Path $worktreeRoot "$branchPart-$timestamp"
         Invoke-ProjectCommand 'git.exe' @('worktree', 'add', $worktree, 'origin/main') | Out-Null
         Invoke-CommandInDirectory $worktree 'git.exe' @('switch', '-c', $publishBranch) | Out-Null
-        Copy-PublishFilesToWorktree -Slug $Slug -DestinationRoot $worktree
-        Assert-PublishPathsOnly -RepoRoot $worktree -Slug $Slug
+        if ($isBatch) {
+            $phase = 'IMPORT'
+            if (-not $SourceParentFolder) { throw 'Batch publish nemá zdrojový nadradený priečinok.' }
+            Invoke-BatchBrokerTool -WorkingDirectory $worktree -Arguments @('import', '--folder', $SourceParentFolder, '--slugs', ($slugs -join ',')) | Out-Null
+        } else {
+            Copy-PublishFilesToWorktree -Slug $slugs[0] -DestinationRoot $worktree
+        }
+        Assert-PublishPathsOnly -RepoRoot $worktree -Slugs $slugs
 
         $phase = 'VALIDATE'
         Invoke-CommandInDirectory $worktree (Get-NpmExe) @('ci') | Out-Null
@@ -700,31 +801,59 @@ function Invoke-IsolatedPublish {
         Invoke-CommandInDirectory $worktree (Get-NpmExe) @('test') | Out-Null
         $phase = 'BUILD'
         Invoke-CommandInDirectory $worktree (Get-NpmExe) @('run', 'build:github-pages') | Out-Null
-        Test-BuildContainsBroker -RepoRoot $worktree -Slug $Slug
+        Test-BuildContainsBrokers -RepoRoot $worktree -Slugs $slugs
 
         $phase = 'COMMIT'
-        Invoke-CommandInDirectory $worktree 'git.exe' @('add', '--', "data/brokers/$Slug.json", "data/status/$Slug.json", "assets/brokers/$Slug/photo.jpg") | Out-Null
-        Assert-PublishPathsOnly -RepoRoot $worktree -Slug $Slug
+        $addArgs = @('add', '--') + (Get-PublishAllowedPathsForSlugs $slugs)
+        Invoke-CommandInDirectory $worktree 'git.exe' $addArgs | Out-Null
+        Assert-PublishPathsOnly -RepoRoot $worktree -Slugs $slugs
+        Assert-PublishDiffOnly -RepoRoot $worktree -Slugs $slugs -Cached
         $pending = Invoke-CommandInDirectory $worktree 'git.exe' @('-c', 'core.quotepath=false', 'status', '--porcelain=v1')
         if (-not $pending.Trim()) { throw 'Publikovanie nemá žiadne zmeny na commit.' }
-        Invoke-CommandInDirectory $worktree 'git.exe' @('commit', '-m', "Publish $DisplayName digital card") | Out-Null
+        $commitMessage = if ($isBatch) { 'Publish WFM broker batch' } else { "Publish $([string]$itemsList[0].displayName) digital card" }
+        Invoke-CommandInDirectory $worktree 'git.exe' @('commit', '-m', $commitMessage) | Out-Null
         $headSha = (Invoke-CommandInDirectory $worktree 'git.exe' @('rev-parse', 'HEAD')).Trim()
 
         $phase = 'PUSH'
         Invoke-CommandInDirectory $worktree 'git.exe' @('push', '-u', 'origin', $publishBranch) | Out-Null
 
         $phase = 'PR'
-        $body = @(
-            "Slug: $Slug",
-            "Verejná URL: $($plan.publicUrl)",
-            "photoPosition: $((Get-BrokerFromCanonicalJson -RepoRoot $worktree -Slug $Slug).photoPosition)",
-            "validate/test/build: PASS",
-            "Publikované cesty:",
-            "- data/brokers/$Slug.json",
-            "- data/status/$Slug.json",
-            "- assets/brokers/$Slug/photo.jpg"
-        ) -join [Environment]::NewLine
-        $prOutput = Invoke-CommandInDirectory $worktree 'gh.exe' @('pr', 'create', '--base', 'main', '--head', $publishBranch, '--title', "Publish $DisplayName digital card", '--body', $body)
+        if ($isBatch) {
+            $rows = @('| Maklér | Slug | Typ |', '| --- | --- | --- |')
+            foreach ($item in $itemsList) {
+                $type = if ($item.classification -eq 'NOT_PUBLISHED') { 'NEW' } elseif ($item.classification -eq 'PUBLISHED_OUTDATED') { 'UPDATE' } else { 'REPAIR' }
+                $rows += "| $($item.displayName) | $($item.slug) | $type |"
+            }
+            $body = @(
+                "Hromadné publikovanie pripravených WFM maklérov.",
+                "",
+                ($rows -join [Environment]::NewLine),
+                "",
+                "New: $(@($itemsList | Where-Object { $_.classification -eq 'NOT_PUBLISHED' }).Count)",
+                "Updated: $(@($itemsList | Where-Object { $_.classification -eq 'PUBLISHED_OUTDATED' }).Count)",
+                "Skipped: automaticky preskočené v preflight",
+                "Invalid: 0 v publikovanom batchi",
+                "",
+                "validate: PASS",
+                "npm test: PASS",
+                "build: PASS"
+            ) -join [Environment]::NewLine
+            $title = 'Publish prepared WFM broker batch'
+        } else {
+            $slug = $slugs[0]
+            $body = @(
+                "Slug: $slug",
+                "Verejná URL: $((Get-PublicBrokerUrl $slug))",
+                "photoPosition: $((Get-BrokerFromCanonicalJson -RepoRoot $worktree -Slug $slug).photoPosition)",
+                "validate/test/build: PASS",
+                "Publikované cesty:",
+                "- data/brokers/$slug.json",
+                "- data/status/$slug.json",
+                "- assets/brokers/$slug/photo.jpg"
+            ) -join [Environment]::NewLine
+            $title = "Publish $([string]$itemsList[0].displayName) digital card"
+        }
+        $prOutput = Invoke-CommandInDirectory $worktree 'gh.exe' @('pr', 'create', '--base', 'main', '--head', $publishBranch, '--title', $title, '--body', $body)
         $prUrl = ($prOutput -split "`r?`n" | Where-Object { $_ -match '^https://github.com/' } | Select-Object -First 1).Trim()
         if (-not $prUrl) { throw 'GitHub PR URL nebola vytvorená.' }
         $prNumber = [regex]::Match($prUrl, '/pull/(\d+)').Groups[1].Value
@@ -736,6 +865,7 @@ function Invoke-IsolatedPublish {
         $viewJson = Invoke-CommandInDirectory $worktree 'gh.exe' @('pr', 'view', $prNumber, '--json', 'headRefOid')
         $view = $viewJson | ConvertFrom-Json
         if ($view.headRefOid -ne $headSha) { throw "PR head SHA sa pred merge zmenil: $($view.headRefOid)" }
+        Assert-PublishDiffOnly -RepoRoot $worktree -Slugs $slugs -Cached
         Invoke-CommandInDirectory $worktree 'gh.exe' @('pr', 'merge', $prNumber, '--merge') | Out-Null
         $mergedJson = Invoke-CommandInDirectory $worktree 'gh.exe' @('pr', 'view', $prNumber, '--json', 'mergeCommit,state,mergedAt,url')
         $merged = $mergedJson | ConvertFrom-Json
@@ -747,20 +877,21 @@ function Invoke-IsolatedPublish {
         $workflowUrl = [string]$workflow.url
 
         $phase = 'VERIFY'
-        Test-PublicCard -Slug $Slug
+        Test-PublicCards -Slugs $slugs
 
         return [pscustomobject]@{
             status = 'PASS'
             published = $true
-            message = 'Vizitka bola úspešne publikovaná.'
-            slug = $Slug
-            publicUrl = $plan.publicUrl
+            message = if ($isBatch) { 'Hromadné publikovanie bolo úspešne dokončené.' } else { 'Vizitka bola úspešne publikovaná.' }
+            slug = if ($isBatch) { '' } else { $slugs[0] }
+            publicUrl = if ($isBatch) { '' } else { Get-PublicBrokerUrl $slugs[0] }
             publishBranch = $publishBranch
             prNumber = $prNumber
             prUrl = $prUrl
             headSha = $headSha
             mergeSha = $mergeSha
             workflowRunUrl = $workflowUrl
+            brokers = @($itemsList)
         }
     } catch {
         $detail = [string]$_.Exception.Message
@@ -779,6 +910,29 @@ function Invoke-IsolatedPublish {
             Write-Log "AFTER: $afterStatus"
         }
     }
+}
+
+function Invoke-IsolatedPublish {
+    param(
+        [Parameter(Mandatory)][string]$Slug,
+        [Parameter(Mandatory)][string]$DisplayName
+    )
+    $item = [pscustomobject]@{
+        slug = $Slug
+        displayName = $DisplayName
+        classification = 'SINGLE'
+    }
+    return Invoke-IsolatedPublishCore -Items @($item) -Mode 'SINGLE'
+}
+
+function Invoke-IsolatedBatchPublish {
+    param(
+        [Parameter(Mandatory)][string]$Folder,
+        [bool]$SkipInvalid = $false
+    )
+    $scan = Get-BatchScan $Folder
+    $items = @(Get-BatchPublishItems -Scan $scan -SkipInvalid $SkipInvalid)
+    return Invoke-IsolatedPublishCore -Items $items -Mode 'BATCH' -SourceParentFolder $Folder
 }
 
 function Test-PortOpen {
@@ -891,6 +1045,49 @@ function Start-Gui {
     $reload.Text = 'Načítať a skontrolovať'
     $reload.Left = 14; $reload.Top = 62; $reload.Width = 170
     $folderGroup.Controls.Add($reload)
+
+    $batchGroup = Add-Group $left 'Hromadné spracovanie' 285
+    $batchPath = New-Object System.Windows.Forms.TextBox
+    $batchPath.Anchor = 'Left,Top,Right'
+    $batchPath.Left = 14; $batchPath.Top = 28; $batchPath.Width = 330
+    $batchGroup.Controls.Add($batchPath)
+    $batchChoose = New-Object System.Windows.Forms.Button
+    $batchChoose.Text = 'Vybrať priečinok s maklérmi'
+    $batchChoose.Anchor = 'Top,Right'
+    $batchChoose.Left = 355; $batchChoose.Top = 26; $batchChoose.Width = 190
+    $batchGroup.Controls.Add($batchChoose)
+    $batchScan = New-Object System.Windows.Forms.Button
+    $batchScan.Text = 'Skontrolovať všetkých'
+    $batchScan.Left = 14; $batchScan.Top = 62; $batchScan.Width = 160
+    $batchGroup.Controls.Add($batchScan)
+    $batchPublish = New-Object System.Windows.Forms.Button
+    $batchPublish.Text = 'Vygenerovať a publikovať všetkých pripravených'
+    $batchPublish.Left = 185; $batchPublish.Top = 62; $batchPublish.Width = 310
+    $batchPublish.Enabled = $false
+    $batchGroup.Controls.Add($batchPublish)
+    $batchSkipInvalid = New-Object System.Windows.Forms.CheckBox
+    $batchSkipInvalid.Text = 'Preskočiť chybné priečinky a pokračovať'
+    $batchSkipInvalid.Left = 14; $batchSkipInvalid.Top = 96; $batchSkipInvalid.Width = 300
+    $batchSkipInvalid.Checked = $false
+    $batchGroup.Controls.Add($batchSkipInvalid)
+    $batchPreview = New-Object System.Windows.Forms.Button
+    $batchPreview.Text = 'Otvoriť hromadný lokálny náhľad'
+    $batchPreview.Left = 330; $batchPreview.Top = 94; $batchPreview.Width = 210
+    $batchGroup.Controls.Add($batchPreview)
+    $batchGrid = New-Object System.Windows.Forms.DataGridView
+    $batchGrid.Left = 14; $batchGrid.Top = 126; $batchGrid.Width = 525; $batchGrid.Height = 108
+    $batchGrid.Anchor = 'Left,Top,Right'
+    $batchGrid.ReadOnly = $true
+    $batchGrid.AllowUserToAddRows = $false
+    $batchGrid.AllowUserToDeleteRows = $false
+    $batchGrid.RowHeadersVisible = $false
+    $batchGrid.SelectionMode = 'FullRowSelect'
+    foreach ($name in @('Meno','Slug','Stav','Akcia','Detail')) { [void]$batchGrid.Columns.Add($name, $name) }
+    $batchGroup.Controls.Add($batchGrid)
+    $batchSummary = New-Object System.Windows.Forms.Label
+    $batchSummary.Left = 14; $batchSummary.Top = 240; $batchSummary.Width = 525; $batchSummary.Height = 36
+    $batchSummary.Text = 'Batch: vyberte nadradený priečinok.'
+    $batchGroup.Controls.Add($batchSummary)
 
     $stateGroup = Add-Group $left 'Stav vstupných súborov' 145
     $stateLabel = New-Object System.Windows.Forms.Label
@@ -1100,9 +1297,12 @@ function Start-Gui {
 
     function Set-UiBusy {
         param([bool]$Busy)
-        foreach ($control in @($choose, $reload, $generateLocal, $generatePublish, $localPreview, $publicPreview)) { $control.Enabled = (-not $Busy) }
+        foreach ($control in @($choose, $reload, $generateLocal, $generatePublish, $localPreview, $publicPreview, $batchChoose, $batchScan, $batchPublish, $batchPreview, $batchSkipInvalid)) { $control.Enabled = (-not $Busy) }
         if (-not $script:LastBrokerInfo) {
             $generateLocal.Enabled = $false; $generatePublish.Enabled = $false; $localPreview.Enabled = $false; $publicPreview.Enabled = $false
+        }
+        if (-not $script:LastBatchScan -or @($script:LastBatchScan.brokers | Where-Object { $_.classification -eq 'NOT_PUBLISHED' -or $_.classification -eq 'PUBLISHED_OUTDATED' -or $_.classification -eq 'PUBLISHED_BROKEN' }).Count -eq 0) {
+            $batchPublish.Enabled = $false
         }
         if ($Busy) { $form.Cursor = [System.Windows.Forms.Cursors]::WaitCursor; $progress.Style = 'Marquee' }
         else { $form.Cursor = [System.Windows.Forms.Cursors]::Default; $progress.Style = 'Continuous'; $progress.Value = 0 }
@@ -1123,6 +1323,46 @@ function Start-Gui {
         $localPreview.Enabled = [bool]$broker.slug
         $publicPreview.Enabled = [bool]$broker.slug
         if (-not $ok -and $errors.Count -gt 0) { $status.Text = 'FAIL ' + ($errors[0]) }
+    }
+
+    function Update-BatchGrid {
+        param($Scan)
+        $batchGrid.Rows.Clear()
+        if (-not $Scan) {
+            $batchSummary.Text = 'Batch: vyberte nadradený priečinok.'
+            $batchPublish.Enabled = $false
+            return
+        }
+        foreach ($item in @($Scan.brokers)) {
+            [void]$batchGrid.Rows.Add([string]$item.displayName, [string]$item.slug, [string]$item.classification, [string]$item.action, [string]$item.detail)
+        }
+        $publishable = [int]$Scan.publishable
+        $batchSummary.Text = "Nájdených: $($Scan.total) | Už aktuálnych: $($Scan.upToDate) | Nových: $($Scan.new) | Aktualizovaných: $($Scan.updated) | Chybných: $($Scan.invalid) | Na publikovanie: $publishable"
+        $batchPublish.Enabled = $publishable -gt 0
+    }
+
+    function Run-BatchScan {
+        if (-not $batchPath.Text -or -not (Test-Path -LiteralPath $batchPath.Text -PathType Container)) {
+            $status.Text = 'FAIL Vyberte existujúci nadradený priečinok s maklérmi.'
+            return
+        }
+        try {
+            $status.Text = 'Kontrolujem všetkých maklérov...'
+            $script:LastBatchFolder = $batchPath.Text
+            $script:LastBatchScan = Get-BatchScan $batchPath.Text
+            Update-BatchGrid $script:LastBatchScan
+            $invalid = [int]$script:LastBatchScan.invalid
+            if ($invalid -gt 0) {
+                $status.Text = "FAIL Hromadné publikovanie bolo zastavené. Opravte $invalid chybný priečinok."
+            } else {
+                $status.Text = "PASS Batch preflight dokončený. Na publikovanie: $($script:LastBatchScan.publishable)"
+            }
+        } catch {
+            $status.Text = "FAIL $($_.Exception.Message)"
+            Write-Log $status.Text
+            $script:LastBatchScan = $null
+            Update-BatchGrid $null
+        }
     }
 
     foreach ($box in $fields.Values) {
@@ -1194,6 +1434,23 @@ function Start-Gui {
             Update-Validation
         }
     })
+
+    $batchChoose.Add_Click({
+        try {
+            $dialog = New-Object System.Windows.Forms.FolderBrowserDialog
+            $dialog.Description = 'Vyberte nadradený priečinok Makléri'
+            $dialog.SelectedPath = if ($batchPath.Text -and (Test-Path -LiteralPath $batchPath.Text -PathType Container)) { $batchPath.Text } else { $ProjectRoot }
+            if ($dialog.ShowDialog() -eq 'OK') {
+                $batchPath.Text = $dialog.SelectedPath
+                Run-BatchScan
+            }
+        } catch {
+            $status.Text = "FAIL $($_.Exception.Message)"
+            Write-Log $status.Text
+        }
+    })
+
+    $batchScan.Add_Click({ Run-BatchScan })
 
     $reload.Add_Click({
         try { Load-BrokerIntoForm $pathBox.Text }
@@ -1330,8 +1587,121 @@ function Start-Gui {
         }
     }
 
+    function Start-BatchPublishWorker {
+        if (-not $script:LastBatchScan) { Run-BatchScan }
+        if (-not $script:LastBatchScan) { return }
+        try {
+            $items = @(Get-BatchPublishItems -Scan $script:LastBatchScan -SkipInvalid ([bool]$batchSkipInvalid.Checked))
+        } catch {
+            $status.Text = "FAIL $($_.Exception.Message)"
+            Write-Log $status.Text
+            return
+        }
+        if ($items.Count -eq 0) {
+            $status.Text = 'FAIL Batch neobsahuje žiadneho pripraveného makléra.'
+            return
+        }
+        $message = @(
+            'Hromadné publikovanie',
+            '',
+            "Noví makléri: $($script:LastBatchScan.new)",
+            "Aktualizácie: $($script:LastBatchScan.updated)",
+            "Preskočení ako aktuálni: $($script:LastBatchScan.upToDate)",
+            '',
+            "Na GitHub bude publikovaných $($items.Count) maklérov.",
+            '',
+            'Pokračovať?'
+        ) -join [Environment]::NewLine
+        $answer = [System.Windows.Forms.MessageBox]::Show($message, 'Hromadné publikovanie', 'YesNo', 'Warning')
+        if ($answer -ne 'Yes') { return }
+
+        try {
+            $script:GenerationResultFile = Join-Path $LogsDir ("batch-result-{0}.json" -f (Get-Date -Format 'yyyyMMdd-HHmmssfff'))
+            $powerShell = (Get-Command powershell.exe -ErrorAction Stop).Source
+            $scriptFile = Join-Path $ProjectRoot 'tools\WFM-Card-Generator.ps1'
+            $arguments = @(
+                '-NoProfile',
+                '-ExecutionPolicy', 'Bypass',
+                '-File', $scriptFile,
+                '-BatchFolder', $script:LastBatchFolder,
+                '-Publish',
+                '-ResultFile', $script:GenerationResultFile,
+                '-Silent'
+            )
+            if ($batchSkipInvalid.Checked) { $arguments += '-SkipInvalid' }
+
+            $psi = New-Object System.Diagnostics.ProcessStartInfo
+            $psi.FileName = $powerShell
+            $psi.Arguments = Join-ProcessArguments $arguments
+            $psi.WorkingDirectory = $ProjectRoot
+            $psi.UseShellExecute = $false
+            $psi.CreateNoWindow = $true
+            $process = New-Object System.Diagnostics.Process
+            $process.StartInfo = $psi
+
+            $timer = New-Object System.Windows.Forms.Timer
+            $timer.Interval = 250
+            $timer.add_Tick({
+                if (-not $script:GenerationProcess) { return }
+                if (-not $script:GenerationProcess.HasExited) { return }
+                $script:GenerationTimer.Stop()
+                Set-UiBusy $false
+                try {
+                    $exitCode = $script:GenerationProcess.ExitCode
+                    $result = $null
+                    if ($script:GenerationResultFile -and (Test-Path -LiteralPath $script:GenerationResultFile -PathType Leaf)) {
+                        $result = Get-Content -LiteralPath $script:GenerationResultFile -Raw -Encoding UTF8 | ConvertFrom-Json
+                    }
+                    if (-not $result) {
+                        $status.Text = "FAIL Batch skončil bez ResultFile. ExitCode=$exitCode`nLog: $LogFile"
+                        return
+                    }
+                    if ($exitCode -ne 0 -or $result.status -ne 'PASS') {
+                        $status.Text = Format-ResultFailureForGui $result
+                        return
+                    }
+                    $status.Text = "PASS $($result.message)"
+                    $batchSummary.Text = "Batch PASS | Publikované: $($result.published) | PR: $($result.prUrl)"
+                    if ($script:GenerationResultFile -and (Test-Path -LiteralPath $script:GenerationResultFile)) {
+                        Remove-Item -LiteralPath $script:GenerationResultFile -Force
+                    }
+                } catch {
+                    $status.Text = "FAIL $($_.Exception.Message)"
+                    Write-Log $status.Text
+                } finally {
+                    if ($script:GenerationProcess) { $script:GenerationProcess.Dispose(); $script:GenerationProcess = $null }
+                    if ($script:GenerationTimer) { $script:GenerationTimer.Dispose(); $script:GenerationTimer = $null }
+                    $script:GenerationResultFile = $null
+                }
+            })
+
+            $script:GenerationProcess = $process
+            $script:GenerationTimer = $timer
+            $status.Text = 'Hromadné publikovanie: WORKTREE / IMPORT / VALIDATE / TEST / BUILD / PR / CHECKS / MERGE / DEPLOY / VERIFY'
+            Set-UiBusy $true
+            if (-not $process.Start()) { throw 'Batch publikovanie sa nepodarilo spustiť.' }
+            $timer.Start()
+        } catch {
+            Set-UiBusy $false
+            if ($script:GenerationProcess) { $script:GenerationProcess.Dispose(); $script:GenerationProcess = $null }
+            if ($script:GenerationTimer) { $script:GenerationTimer.Dispose(); $script:GenerationTimer = $null }
+            $status.Text = "FAIL $($_.Exception.Message)"
+            Write-Log $status.Text
+        }
+    }
+
     $generateLocal.Add_Click({ Start-GenerateWorker $false })
     $generatePublish.Add_Click({ Start-GenerateWorker $true })
+    $batchPublish.Add_Click({ Start-BatchPublishWorker })
+    $batchPreview.Add_Click({
+        try {
+            $url = Start-LocalPreview ''
+            $status.Text = "PASS Hromadný lokálny náhľad: $url"
+        } catch {
+            $status.Text = "FAIL $($_.Exception.Message)"
+            Write-Log $status.Text
+        }
+    })
     $localPreview.Add_Click({
         try {
             $url = Start-LocalPreview $fields['slug'].Text
@@ -1646,6 +2016,142 @@ function Invoke-PublishWorktreeIsolationSelfTest {
     }
 }
 
+function New-BatchSelfTestBrokerFolder {
+    param(
+        [Parameter(Mandatory)][string]$Parent,
+        [Parameter(Mandatory)][string]$Name,
+        [Parameter(Mandatory)][string]$Slug,
+        [Parameter(Mandatory)][string]$Email,
+        [Parameter(Mandatory)][string]$Phone
+    )
+    Add-Type -AssemblyName System.Drawing
+    $folder = Join-Path $Parent $Name
+    New-Item -ItemType Directory -Path $folder -Force | Out-Null
+    $vcf = @(
+        'BEGIN:VCARD',
+        'VERSION:3.0',
+        "N:$($Name.Split(' ')[-1]);$($Name.Split(' ')[0]);;;",
+        "FN:$Name",
+        'ORG:WFM Reality',
+        'TITLE:Realitný maklér',
+        "TEL;TYPE=CELL:$Phone",
+        "EMAIL:$Email",
+        'URL:https://www.wfmreality.sk/',
+        'END:VCARD'
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText((Join-Path $folder 'kontakt.vcf'), $vcf, [System.Text.UTF8Encoding]::new($false))
+    $bitmap = [System.Drawing.Bitmap]::new(40, 40)
+    try {
+        $graphics = [System.Drawing.Graphics]::FromImage($bitmap)
+        $graphics.Clear([System.Drawing.Color]::White)
+        $graphics.Dispose()
+        $bitmap.Save((Join-Path $folder 'fotografia.jpg'), [System.Drawing.Imaging.ImageFormat]::Jpeg)
+    } finally {
+        $bitmap.Dispose()
+    }
+    $broker = [ordered]@{
+        slug = $Slug
+        displayName = $Name
+        firstName = $Name.Split(' ')[0]
+        lastName = $Name.Split(' ')[-1]
+        title = 'Realitný maklér'
+        company = 'WFM Reality'
+        phoneDisplay = $Phone
+        phoneE164 = $Phone
+        email = $Email
+        website = 'https://www.wfmreality.sk/'
+        whatsapp = "https://wa.me/$($Phone.Replace('+',''))"
+        photoPosition = '50% 50%'
+        social = [ordered]@{
+            facebook = 'https://www.facebook.com/WFMReality/'
+            instagram = 'https://www.instagram.com/wfmreality.sk/'
+        }
+    }
+    [System.IO.File]::WriteAllText((Join-Path $folder 'broker.json'), (($broker | ConvertTo-Json -Depth 8) + [Environment]::NewLine), [System.Text.UTF8Encoding]::new($false))
+    return $folder
+}
+
+function Invoke-BatchDiscoverySelfTest {
+    $base = Join-Path $ProjectRoot ("work\tests\batch-discovery-{0}" -f (Get-Date -Format 'yyyyMMddHHmmssfff'))
+    New-Item -ItemType Directory -Path $base -Force | Out-Null
+    $oldSkip = [Environment]::GetEnvironmentVariable('WFM_BATCH_SKIP_HTTP', 'Process')
+    [Environment]::SetEnvironmentVariable('WFM_BATCH_SKIP_HTTP', '1', 'Process')
+    try {
+        New-BatchSelfTestBrokerFolder -Parent $base -Name 'Batch Test Jeden' -Slug 'batch-test-jeden' -Email 'batch.one@example.com' -Phone '+421900111001' | Out-Null
+        New-BatchSelfTestBrokerFolder -Parent $base -Name 'Batch Test Dva' -Slug 'batch-test-dva' -Email 'batch.two@example.com' -Phone '+421900111002' | Out-Null
+        New-BatchSelfTestBrokerFolder -Parent $base -Name 'Batch Test Tri' -Slug 'batch-test-tri' -Email 'batch.three@example.com' -Phone '+421900111003' | Out-Null
+        New-Item -ItemType Directory -Path (Join-Path $base 'Neplatny Broker') -Force | Out-Null
+        Set-Content -LiteralPath (Join-Path $base 'pomocny-subor.txt') -Value 'ignore' -Encoding UTF8
+        $scan = Get-BatchScan $base
+        if ($scan.total -ne 4) { throw "Batch discovery očakával 4 priečinky, našiel $($scan.total)" }
+        if ($scan.new -ne 3) { throw "Batch discovery očakával 3 nových, našiel $($scan.new)" }
+        if ($scan.invalid -ne 1) { throw "Batch discovery očakával 1 invalid, našiel $($scan.invalid)" }
+        Write-Log 'PASS BatchDiscoverySelfTest'
+        if (-not $Silent) { Write-Host 'PASS BatchDiscoverySelfTest' }
+    } finally {
+        [Environment]::SetEnvironmentVariable('WFM_BATCH_SKIP_HTTP', $oldSkip, 'Process')
+        if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }
+    }
+}
+
+function Invoke-BatchAllowlistSelfTest {
+    $base = Join-Path $ProjectRoot ("work\tests\batch-allowlist-{0}" -f (Get-Date -Format 'yyyyMMddHHmmssfff'))
+    New-Item -ItemType Directory -Path $base -Force | Out-Null
+    try {
+        Invoke-CommandInDirectory $base 'git.exe' @('init') | Out-Null
+        Invoke-CommandInDirectory $base 'git.exe' @('config', 'user.email', 'test@example.com') | Out-Null
+        Invoke-CommandInDirectory $base 'git.exe' @('config', 'user.name', 'WFM Test') | Out-Null
+        Set-Content -LiteralPath (Join-Path $base 'README.md') -Value 'test' -Encoding UTF8
+        Invoke-CommandInDirectory $base 'git.exe' @('add', 'README.md') | Out-Null
+        Invoke-CommandInDirectory $base 'git.exe' @('commit', '-m', 'Initial') | Out-Null
+        foreach ($slug in @('batch-a','batch-b')) {
+            foreach ($relative in (Get-PublishAllowedPaths $slug)) {
+                $file = Join-Path $base ($relative -replace '/', [System.IO.Path]::DirectorySeparatorChar)
+                New-Item -ItemType Directory -Path (Split-Path -Parent $file) -Force | Out-Null
+                if ($relative -like '*.jpg') { [System.IO.File]::WriteAllBytes($file, [byte[]](0xFF,0xD8,0xFF,0xD9)) }
+                else { Set-Content -LiteralPath $file -Value '{}' -Encoding UTF8 }
+            }
+        }
+        Assert-PublishPathsOnly -RepoRoot $base -Slugs @('batch-a','batch-b')
+        Set-Content -LiteralPath (Join-Path $base 'dist-leak.txt') -Value 'bad' -Encoding UTF8
+        try {
+            Assert-PublishPathsOnly -RepoRoot $base -Slugs @('batch-a','batch-b')
+            throw 'Batch allowlist nezachytil nepovolenú cestu.'
+        } catch {
+            if ($_.Exception.Message -eq 'Batch allowlist nezachytil nepovolenú cestu.') { throw }
+        }
+        Write-Log 'PASS BatchAllowlistSelfTest'
+        if (-not $Silent) { Write-Host 'PASS BatchAllowlistSelfTest' }
+    } finally {
+        if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }
+    }
+}
+
+function Invoke-BatchResultFileSelfTest {
+    $file = Join-Path $LogsDir ("batch-result-selftest-{0}.json" -f (Get-Date -Format 'yyyyMMddHHmmssfff'))
+    $batch = [pscustomobject]@{
+        total = 3
+        new = 1
+        updated = 1
+        skipped = 1
+        invalid = 0
+        published = 2
+        brokers = @(
+            [pscustomobject]@{ slug = 'batch-a'; displayName = 'Batch A'; classification = 'NOT_PUBLISHED'; result = 'PASS'; publicUrl = Get-PublicBrokerUrl 'batch-a' },
+            [pscustomobject]@{ slug = 'batch-b'; displayName = 'Batch B'; classification = 'PUBLISHED_OUTDATED'; result = 'PASS'; publicUrl = Get-PublicBrokerUrl 'batch-b' }
+        )
+    }
+    Write-ResultFile -Path $file -Status 'PASS' -Slug '' -Published $true -Message 'Batch PASS' -Mode 'BATCH' -Batch $batch -Phase 'VERIFY'
+    $result = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($result.mode -ne 'BATCH') { throw 'Batch ResultFile nemá mode=BATCH.' }
+    foreach ($name in @('total','new','updated','skipped','invalid','published','brokers','logFile')) {
+        if ($result.PSObject.Properties.Name -notcontains $name) { throw "Batch ResultFile neobsahuje $name" }
+    }
+    Remove-Item -LiteralPath $file -Force
+    Write-Log 'PASS BatchResultFileSelfTest'
+    if (-not $Silent) { Write-Host 'PASS BatchResultFileSelfTest' }
+}
+
 try {
     Write-Log "START ProjectRoot=$ProjectRoot PowerShell=$($PSVersionTable.PSVersion)"
     Remove-OldLogs
@@ -1685,9 +2191,66 @@ try {
         Write-Log 'PASS'
         exit 0
     }
+    if ($BatchDiscoverySelfTest) {
+        Invoke-BatchDiscoverySelfTest
+        Write-Log 'PASS'
+        exit 0
+    }
+    if ($BatchAllowlistSelfTest) {
+        Invoke-BatchAllowlistSelfTest
+        Write-Log 'PASS'
+        exit 0
+    }
+    if ($BatchResultFileSelfTest) {
+        Invoke-BatchResultFileSelfTest
+        Write-Log 'PASS'
+        exit 0
+    }
     if ($PublicPreview404SelfTest) {
         Invoke-PublicPreview404SelfTest
         Write-Log 'PASS'
+        exit 0
+    }
+    if ($BatchFolder) {
+        if (-not $Publish) { throw "-Publish je povinný pre hromadné publikovanie v automatickom režime." }
+        $published = Invoke-IsolatedBatchPublish -Folder $BatchFolder -SkipInvalid ([bool]$SkipInvalid)
+        if ($ResultFile) {
+            $batch = [pscustomobject]@{
+                total = @($published.brokers).Count
+                new = @($published.brokers | Where-Object { $_.classification -eq 'NOT_PUBLISHED' }).Count
+                updated = @($published.brokers | Where-Object { $_.classification -eq 'PUBLISHED_OUTDATED' }).Count
+                skipped = 0
+                invalid = 0
+                published = @($published.brokers).Count
+                brokers = @($published.brokers | ForEach-Object {
+                    [pscustomobject]@{
+                        slug = [string]$_.slug
+                        displayName = [string]$_.displayName
+                        classification = [string]$_.classification
+                        result = 'PASS'
+                        publicUrl = Get-PublicBrokerUrl ([string]$_.slug)
+                    }
+                })
+            }
+            Write-ResultFile `
+                -Path $ResultFile `
+                -Status 'PASS' `
+                -Slug '' `
+                -Published $true `
+                -Message $published.message `
+                -Mode 'BATCH' `
+                -Phase 'VERIFY' `
+                -PublicUrl '' `
+                -PublishBranch ([string]$published.publishBranch) `
+                -PrNumber ([string]$published.prNumber) `
+                -PrUrl ([string]$published.prUrl) `
+                -HeadSha ([string]$published.headSha) `
+                -MergeSha ([string]$published.mergeSha) `
+                -WorkflowRunUrl ([string]$published.workflowRunUrl) `
+                -Batch $batch
+        }
+        Write-Log 'PASS'
+        if (-not $Silent) { Write-Host "PASS. Log: $LogFile" }
         exit 0
     }
     if ($Generate) {
@@ -1728,7 +2291,8 @@ try {
                 $detail = $match.Groups[2].Value
             }
             $summary = Get-FailureSummary $detail
-            Write-ResultFile -Path $ResultFile -Status 'FAIL' -Slug (Get-ResultSlug $BrokerFolder $OverrideFile) -Published $false -Message $summary -Detail $detail -Phase $phase
+            $mode = if ($BatchFolder) { 'BATCH' } else { 'SINGLE' }
+            Write-ResultFile -Path $ResultFile -Status 'FAIL' -Slug (Get-ResultSlug $BrokerFolder $OverrideFile) -Published $false -Message $summary -Detail $detail -Phase $phase -Mode $mode
         } catch {
             Write-Log ("FAIL ResultFile zápis zlyhal: " + $_.Exception.Message)
         }

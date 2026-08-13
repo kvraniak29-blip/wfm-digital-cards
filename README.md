@@ -30,6 +30,8 @@ Spustit-WFM-Generator.cmd
 
 Spúšťač je pripravený na dvojklik vo Windows. Nastaví kódovanie konzoly na UTF-8, spustí Windows PowerShell v režime `-STA` a zachová návratový kód skriptu. Samotný súbor `tools/WFM-Card-Generator.ps1` je uložený ako UTF-8 with BOM, aby Windows PowerShell 5.1 zobrazoval slovenské texty bez mojibake. Aplikácia beží ako bežný používateľ, nevyžaduje správcu a zapisuje logy do `logs/`.
 
+### Jeden maklér
+
 Postup:
 
 1. kliknite na `Vybrať priečinok makléra`,
@@ -44,10 +46,51 @@ Tlačidlá generovania sú deaktivované, kým nie je načítaný platný prieč
 
 Publikovanie z GUI nevyžaduje ručné prepnutie lokálnej vetvy na `main`. Tlačidlo `Vygenerovať a publikovať` najprv dokončí lokálne generovanie vybraného makléra, potom vytvorí dočasný izolovaný Git worktree z aktuálneho `origin/main`, skopíruje iba kanonické súbory daného makléra, spustí validáciu/test/build, vytvorí publikačný PR, počká na checks, zlúči PR a overí produkčnú GitHub Pages URL. Pôvodná vetva, index a lokálne staged súbory zostávajú nedotknuté.
 
+### Viac maklérov
+
+Hromadné spracovanie používa rovnaké izolované publikačné jadro ako jeden maklér. Vytvára jeden dočasný worktree z `origin/main`, jednu publish vetvu, jeden commit, jeden PR, jeden merge a jeden GitHub Pages deploy.
+
+Postup:
+
+1. Každý maklér má samostatný priečinok.
+2. Všetky priečinky vložte do jedného nadradeného priečinka, napríklad `Makléri`.
+3. Kliknite na `Vybrať priečinok s maklérmi`.
+4. Kliknite na `Skontrolovať všetkých`.
+5. Skontrolujte tabuľku `NEW` / `UPDATE` / `SKIP` / `ERROR`.
+6. Kliknite na `Vygenerovať a publikovať všetkých pripravených`.
+7. Potvrďte jeden spoločný batch.
+8. Počkajte na `PASS`.
+
+Klasifikácia:
+
+- `PUBLISHED_UP_TO_DATE` - maklér existuje v `origin/main`, kanonické dáta sú rovnaké a verejné súbory sú dostupné; automaticky sa preskočí.
+- `NOT_PUBLISHED` - nový maklér pripravený na publikovanie.
+- `PUBLISHED_OUTDATED` - existujúci maklér má zmenu v kontaktoch, sociálnych sieťach, fotografii alebo `photoPosition`.
+- `PUBLISHED_BROKEN` - dáta existujú v Gite, ale verejná vizitka alebo súbor nie je dostupný.
+- `INVALID` - vstupný priečinok má chybu, napríklad chýba VCF/fotografia, má duplicitný slug, duplicitný e-mail alebo neplatný kontakt.
+
+Ak je v batchi aspoň jeden `INVALID`, predvolený režim nepublikuje nič. Checkbox `Preskočiť chybné priečinky a pokračovať` je predvolene vypnutý; po zapnutí sa publikujú iba validní pripravení makléri.
+
+Batch commit používa dynamický allowlist. Pre každý publikovaný slug smú byť v commite iba:
+
+```text
+data/brokers/<slug>.json
+data/status/<slug>.json
+assets/brokers/<slug>/photo.jpg
+```
+
+Zdrojové priečinky, `dist/`, `logs/`, `work/`, `node_modules/` ani lokálny priečinok `Makléri/` sa necommitujú.
+
 Automatický režim:
 
 ```powershell
 .\tools\WFM-Card-Generator.ps1 -BrokerFolder "C:\cesta\Maklér" -Generate -Publish -Silent
+```
+
+Automatický batch režim:
+
+```powershell
+.\tools\WFM-Card-Generator.ps1 -BatchFolder "C:\cesta\Makléri" -Publish -Silent
 ```
 
 Exit code `0` znamená PASS. Nenulový exit code znamená FAIL.

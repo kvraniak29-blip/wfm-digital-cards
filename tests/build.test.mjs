@@ -49,8 +49,19 @@ await test("Windows PowerShell generátor je uložený ako UTF-8 BOM", async () 
   assert.ok(text.includes("GuiPhotoPositionSelfTest"));
   assert.ok(text.includes("Paint-CircularPhotoPreview"));
   assert.ok(text.includes("Invoke-IsolatedPublish"));
+  assert.ok(text.includes("Invoke-IsolatedPublishCore"));
+  assert.ok(text.includes("Invoke-IsolatedBatchPublish"));
   assert.ok(text.includes("PublishPlanSelfTest"));
   assert.ok(text.includes("PublishWorktreeIsolationSelfTest"));
+  assert.ok(text.includes("BatchDiscoverySelfTest"));
+  assert.ok(text.includes("BatchAllowlistSelfTest"));
+  assert.ok(text.includes("BatchResultFileSelfTest"));
+  assert.ok(text.includes("Vybrať priečinok s maklérmi"));
+  assert.ok(text.includes("Skontrolovať všetkých"));
+  assert.ok(text.includes("Vygenerovať a publikovať všetkých pripravených"));
+  assert.ok(text.includes("PUBLISHED_OUTDATED"));
+  assert.ok(text.includes("NOT_PUBLISHED"));
+  assert.ok(text.includes("PUBLISHED_BROKEN"));
   assert.ok(!text.includes("Publikovanie je povolené iba na vetve main"));
 });
 
@@ -354,6 +365,63 @@ await test("verejná URL 404 self-test neotvára prehliadač a zobrazí správu"
   ], { cwd: root, encoding: "utf8" });
   assert.ok(output.includes("PASS") || output.length === 0);
   await assertLatestGeneratorLogClean();
+});
+
+await test("batch discovery self-test rozpozná validných a invalidných maklérov", async () => {
+  if (process.platform !== "win32") return;
+  const output = execFileSync("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "tools/WFM-Card-Generator.ps1",
+    "-BatchDiscoverySelfTest",
+    "-Silent"
+  ], { cwd: root, encoding: "utf8" });
+  assert.ok(output.includes("PASS") || output.length === 0);
+  await assertLatestGeneratorLogClean();
+});
+
+await test("batch allowlist self-test povolí iba kanonické cesty ready slugov", async () => {
+  if (process.platform !== "win32") return;
+  const output = execFileSync("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "tools/WFM-Card-Generator.ps1",
+    "-BatchAllowlistSelfTest",
+    "-Silent"
+  ], { cwd: root, encoding: "utf8" });
+  assert.ok(output.includes("PASS") || output.length === 0);
+  await assertLatestGeneratorLogClean();
+});
+
+await test("batch ResultFile self-test obsahuje batch schému", async () => {
+  if (process.platform !== "win32") return;
+  const output = execFileSync("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "tools/WFM-Card-Generator.ps1",
+    "-BatchResultFileSelfTest",
+    "-Silent"
+  ], { cwd: root, encoding: "utf8" });
+  assert.ok(output.includes("PASS") || output.length === 0);
+  await assertLatestGeneratorLogClean();
+});
+
+await test("batch helper neobsahuje reálny GitHub PR ani merge v scan/import ceste", async () => {
+  const text = await fs.readFile(path.join(root, "scripts", "batch-brokers.mjs"), "utf8");
+  assert.ok(text.includes("scanBatch"));
+  assert.ok(text.includes("importBatch"));
+  assert.ok(text.includes("PUBLISHED_UP_TO_DATE"));
+  assert.ok(text.includes("PUBLISHED_OUTDATED"));
+  assert.ok(text.includes("NOT_PUBLISHED"));
+  assert.ok(text.includes("PUBLISHED_BROKEN"));
+  assert.ok(!text.includes("gh pr create"));
+  assert.ok(!text.includes("gh pr merge"));
 });
 
 await test("cleanup testov odmieta reálne maklérske slugy", async () => {
