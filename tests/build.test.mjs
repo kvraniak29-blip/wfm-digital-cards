@@ -10,6 +10,7 @@ import { PNG } from "pngjs";
 import { loadBrokers, loadCompany, readJson, root, slugify } from "../scripts/lib.mjs";
 import { validateAll, validateBranding, validatePhotos } from "../scripts/validate-data.mjs";
 import { parseVCard } from "../scripts/vcard-parser.mjs";
+import { createBrokerFingerprint } from "../scripts/batch-brokers.mjs";
 
 const results = [];
 const realKristianSlug = "kristian-vraniak";
@@ -424,6 +425,90 @@ await test("batch helper neobsahuje reálny GitHub PR ani merge v scan/import ce
   assert.ok(!text.includes("gh pr merge"));
 });
 
+await test("batch fingerprint ignoruje phoneDisplay formatting", async () => {
+  const { photo } = await makeFingerprintPhotos("phone-display");
+  const source = await fingerprintForBroker({ phoneDisplay: "+421904882685" }, photo);
+  const origin = await fingerprintForBroker({ phoneDisplay: "+421 904 882 685" }, photo);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_UP_TO_DATE");
+});
+
+await test("batch fingerprint normalizuje website trailing slash", async () => {
+  const { photo } = await makeFingerprintPhotos("website-slash");
+  const source = await fingerprintForBroker({ website: "https://www.wfmreality.sk" }, photo);
+  const origin = await fingerprintForBroker({ website: "https://www.wfmreality.sk/" }, photo);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_UP_TO_DATE");
+});
+
+await test("batch fingerprint aplikuje firemný social fallback", async () => {
+  const { photo } = await makeFingerprintPhotos("social-fallback");
+  const source = await fingerprintForBroker({ social: { facebook: "https://www.facebook.com/WFMReality/", instagram: "https://www.instagram.com/wfmreality.sk/" } }, photo);
+  const origin = await fingerprintForBroker({ social: { facebook: null, instagram: null } }, photo);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_UP_TO_DATE");
+});
+
+await test("batch fingerprint normalizuje rozdielny JPEG encoding", async () => {
+  const { photo, samePixelsDifferentEncoding } = await makeFingerprintPhotos("jpeg-encoding");
+  const rawA = await fs.readFile(photo);
+  const rawB = await fs.readFile(samePixelsDifferentEncoding);
+  assert.notEqual(crypto.createHash("sha256").update(rawA).digest("hex"), crypto.createHash("sha256").update(rawB).digest("hex"));
+  const source = await fingerprintForBroker({}, photo);
+  const origin = await fingerprintForBroker({}, samePixelsDifferentEncoding);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_UP_TO_DATE");
+});
+
+await test("batch fingerprint reprodukuje Jakubovu combined regression ako SKIP", async () => {
+  const { photo, samePixelsDifferentEncoding } = await makeFingerprintPhotos("jakub-combined");
+  const source = await fingerprintForBroker({
+    phoneDisplay: "+421904882685",
+    website: "https://www.wfmreality.sk",
+    social: {
+      facebook: "https://www.facebook.com/WFMReality/",
+      instagram: "https://www.instagram.com/wfmreality.sk/"
+    }
+  }, photo);
+  const origin = await fingerprintForBroker({
+    phoneDisplay: "+421 904 882 685",
+    website: "https://www.wfmreality.sk/",
+    social: { facebook: null, instagram: null }
+  }, samePixelsDifferentEncoding);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_UP_TO_DATE");
+});
+
+await test("batch fingerprint zachytí skutočnú zmenu phoneE164", async () => {
+  const { photo } = await makeFingerprintPhotos("real-phone");
+  const source = await fingerprintForBroker({ phoneE164: "+421904882685" }, photo);
+  const origin = await fingerprintForBroker({ phoneE164: "+421904882686" }, photo);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_OUTDATED");
+});
+
+await test("batch fingerprint zachytí skutočnú zmenu website", async () => {
+  const { photo } = await makeFingerprintPhotos("real-website");
+  const source = await fingerprintForBroker({ website: "https://www.wfmreality.sk/" }, photo);
+  const origin = await fingerprintForBroker({ website: "https://example.com/" }, photo);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_OUTDATED");
+});
+
+await test("batch fingerprint zachytí skutočnú zmenu social URL", async () => {
+  const { photo } = await makeFingerprintPhotos("real-social");
+  const source = await fingerprintForBroker({ social: { facebook: "https://www.facebook.com/WFMReality/", instagram: "https://www.instagram.com/wfmreality.sk/" } }, photo);
+  const origin = await fingerprintForBroker({ social: { facebook: "https://www.facebook.com/InaFirma/", instagram: "https://www.instagram.com/wfmreality.sk/" } }, photo);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_OUTDATED");
+});
+
+await test("batch fingerprint zachytí skutočne inú fotografiu", async () => {
+  const { photo, differentPhoto } = await makeFingerprintPhotos("real-photo");
+  const source = await fingerprintForBroker({}, photo);
+  const origin = await fingerprintForBroker({}, differentPhoto);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_OUTDATED");
+});
+
+await test("batch fingerprint zachytí zmenu photoPosition", async () => {
+  const { photo } = await makeFingerprintPhotos("photo-position");
+  const source = await fingerprintForBroker({ photoPosition: "50% 0%" }, photo);
+  const origin = await fingerprintForBroker({ photoPosition: "50% 50%" }, photo);
+  assert.equal(classifyFingerprint(source, origin), "PUBLISHED_OUTDATED");
+});
+
 await test("cleanup testov odmieta reálne maklérske slugy", async () => {
   await assert.rejects(() => cleanupTestBroker(realKristianSlug), /Odmietnuté čistenie netestovacieho slugu/);
   await assert.rejects(() => cleanupTestBroker("jakub-svec"), /Odmietnuté čistenie netestovacieho slugu/);
@@ -607,6 +692,48 @@ async function makeFixtureFolder(name, imageType, overrides = {}) {
     await fs.writeFile(path.join(folder, "broker.json"), `${JSON.stringify(overrides, null, 2)}\n`, "utf8");
   }
   return folder;
+}
+
+async function makeFingerprintPhotos(name) {
+  const folder = path.join(workRoot, `fingerprint-${name}-${Date.now()}`);
+  await fs.mkdir(folder, { recursive: true });
+  const photo = path.join(folder, "photo-a.jpg");
+  const samePixelsDifferentEncoding = path.join(folder, "photo-b.jpg");
+  const differentPhoto = path.join(folder, "photo-c.jpg");
+  const base = await sharp({ create: { width: 96, height: 96, channels: 3, background: "#0b4c55" } }).jpeg({ quality: 92 }).toBuffer();
+  await fs.writeFile(photo, base);
+  await sharp(base).withMetadata({ density: 144 }).jpeg({ quality: 92, mozjpeg: false }).toFile(samePixelsDifferentEncoding);
+  await sharp({ create: { width: 96, height: 96, channels: 3, background: "#e8b63f" } }).jpeg({ quality: 92 }).toFile(differentPhoto);
+  return { folder, photo, samePixelsDifferentEncoding, differentPhoto };
+}
+
+async function fingerprintForBroker(overrides, photoFile) {
+  const broker = {
+    active: true,
+    slug: "jakub-svec",
+    firstName: "Jakub",
+    lastName: "Švec",
+    displayName: "Jakub Švec",
+    title: "Realitný maklér",
+    company: "WFM Reality",
+    phoneDisplay: "+421 904 882 685",
+    phoneE164: "+421904882685",
+    email: "jakub.svec@wfmreality.sk",
+    website: "https://www.wfmreality.sk/",
+    whatsapp: "https://wa.me/421904882685",
+    photoPosition: "50% 50%",
+    social: {
+      facebook: "https://www.facebook.com/WFMReality/",
+      instagram: "https://www.instagram.com/wfmreality.sk/"
+    },
+    ...overrides
+  };
+  if (overrides.social) broker.social = overrides.social;
+  return await createBrokerFingerprint(broker, { file: photoFile });
+}
+
+function classifyFingerprint(source, origin) {
+  return source.fingerprint === origin.fingerprint ? "PUBLISHED_UP_TO_DATE" : "PUBLISHED_OUTDATED";
 }
 
 function testBrokerOverrides(overrides = {}) {

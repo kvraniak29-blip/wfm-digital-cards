@@ -2,29 +2,33 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { execFileSync } from "node:child_process";
-import { brokerUrl, deploymentFromEnv, loadDeployment, normalizePhoto, parseArgs, root, sha256File, writeText } from "./lib.mjs";
+import { pathToFileURL } from "node:url";
+import { brokerUrl, deploymentFromEnv, loadCompany, loadDeployment, normalizePhoto, parseArgs, root, sha256File, writeText } from "./lib.mjs";
 import { inspectBrokerFolder } from "./inspect-broker-folder.mjs";
 import { validateBroker } from "./validate-data.mjs";
 
 const args = parseArgs(process.argv.slice(2));
 const command = args._ || process.argv[2];
+const isMain = process.argv[1] ? import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href : false;
 
-try {
-  if (command === "scan") {
-    const folder = args.folder || process.argv[3];
-    if (!folder) throw new Error("Použitie: node scripts/batch-brokers.mjs scan --folder <Makléri>");
-    console.log(JSON.stringify(await scanBatch(folder), null, 2));
-  } else if (command === "import") {
-    const folder = args.folder || process.argv[3];
-    const slugs = String(args.slugs || "").split(",").map((value) => value.trim()).filter(Boolean);
-    if (!folder || slugs.length === 0) throw new Error("Použitie: node scripts/batch-brokers.mjs import --folder <Makléri> --slugs slug-a,slug-b");
-    console.log(JSON.stringify(await importBatch(folder, slugs), null, 2));
-  } else {
-    throw new Error("Použite príkaz scan alebo import.");
+if (isMain) {
+  try {
+    if (command === "scan") {
+      const folder = args.folder || process.argv[3];
+      if (!folder) throw new Error("Použitie: node scripts/batch-brokers.mjs scan --folder <Makléri>");
+      console.log(JSON.stringify(await scanBatch(folder), null, 2));
+    } else if (command === "import") {
+      const folder = args.folder || process.argv[3];
+      const slugs = String(args.slugs || "").split(",").map((value) => value.trim()).filter(Boolean);
+      if (!folder || slugs.length === 0) throw new Error("Použitie: node scripts/batch-brokers.mjs import --folder <Makléri> --slugs slug-a,slug-b");
+      console.log(JSON.stringify(await importBatch(folder, slugs), null, 2));
+    } else {
+      throw new Error("Použite príkaz scan alebo import.");
+    }
+  } catch (error) {
+    console.error(`FAIL ${error.message}`);
+    process.exit(1);
   }
-} catch (error) {
-  console.error(`FAIL ${error.message}`);
-  process.exit(1);
 }
 
 export async function scanBatch(parentFolder) {
@@ -57,7 +61,7 @@ export async function scanBatch(parentFolder) {
           classification = "PUBLISHED_BROKEN";
           action = "DIAGNOSE";
           detail = `Publikovaný v Gite, ale verejné súbory nie sú dostupné: ${publicState.detail}`;
-        } else if (origin.fingerprint === prepared.fingerprint) {
+      } else if (fingerprintsMatch(prepared, origin)) {
           classification = "PUBLISHED_UP_TO_DATE";
           action = "SKIP";
           detail = "SKIP - už publikovaný a aktuálny";
@@ -119,40 +123,34 @@ export async function importBatch(parentFolder, slugs) {
 
 async function preparedBroker(folder) {
   const info = await inspectBrokerFolder(folder);
-  const broker = canonicalBroker(info.broker);
-  const tempDir = path.join(root, "work", "batch-fingerprints");
-  await fs.mkdir(tempDir, { recursive: true });
-  const tempPhoto = path.join(tempDir, `${broker.slug}-${process.pid}-${Date.now()}.jpg`);
-  try {
-    await normalizePhoto(info.photo, tempPhoto);
-    const photoHash = await sha256File(tempPhoto);
-    const brokerHash = sha256(stableJson(broker));
-    return { folder: info.folder, sourcePhoto: info.photo, broker, photoHash, brokerHash, fingerprint: sha256(`${brokerHash}:${photoHash}`) };
-  } finally {
-    await fs.rm(tempPhoto, { force: true }).catch(() => {});
-  }
+  const fingerprint = await createBrokerFingerprint(info.broker, { file: info.photo });
+  const broker = await canonicalBroker(info.broker);
+  return { folder: info.folder, sourcePhoto: info.photo, broker, brokerHash: fingerprint.brokerHash, photoHash: fingerprint.photoHash, fingerprint: fingerprint.fingerprint };
 }
 
-function canonicalBroker(input) {
-  const phoneE164 = input.phoneE164 || "";
+async function canonicalBroker(input, options = {}) {
+  const company = await loadCompanySafe();
+  const phoneE164 = trim(input.phoneE164 || "");
+  const social = input.social || {};
+  const forFingerprint = options.forFingerprint === true;
   return {
     active: input.active ?? true,
-    slug: input.slug,
-    firstName: input.firstName,
-    lastName: input.lastName,
-    displayName: input.displayName,
-    title: input.title,
-    company: input.company,
-    phoneDisplay: input.phoneDisplay || phoneE164,
+    slug: trim(input.slug),
+    firstName: trim(input.firstName),
+    lastName: trim(input.lastName),
+    displayName: trim(input.displayName),
+    title: trim(input.title || "Realitný maklér"),
+    company: trim(input.company || company.name),
+    phoneDisplay: forFingerprint ? phoneE164 : trim(input.phoneDisplay || phoneE164),
     phoneE164,
-    email: input.email,
-    website: input.website,
-    whatsapp: input.whatsapp || (phoneE164 ? `https://wa.me/${phoneE164.replace("+", "")}` : ""),
-    photo: `assets/brokers/${input.slug}/photo.jpg`,
-    photoPosition: input.photoPosition || "50% 50%",
+    email: trim(input.email),
+    website: normalizeUrl(input.website || company.website),
+    whatsapp: normalizeUrl(phoneE164 ? `https://wa.me/${phoneE164.replace("+", "")}` : input.whatsapp),
+    photo: `assets/brokers/${trim(input.slug)}/photo.jpg`,
+    photoPosition: trim(input.photoPosition || "50% 50%"),
     social: {
-      facebook: input.social?.facebook ?? null,
-      instagram: input.social?.instagram ?? null
+      facebook: normalizeUrl(social.facebook || company.facebook || null),
+      instagram: normalizeUrl(social.instagram || company.instagram || null)
     }
   };
 }
@@ -161,16 +159,24 @@ async function originFingerprint(slug) {
   const brokerRaw = gitShow(`origin/main:data/brokers/${slug}.json`);
   const photoRaw = gitShowBuffer(`origin/main:assets/brokers/${slug}/photo.jpg`);
   if (!brokerRaw || !photoRaw) return { exists: false, fingerprint: "" };
-  const broker = canonicalBroker(JSON.parse(brokerRaw));
+  const fingerprint = await createBrokerFingerprint(JSON.parse(brokerRaw), { buffer: photoRaw, slug });
+  const rawPhotoHash = sha256(photoRaw);
+  const photoHashCandidates = Array.from(new Set([rawPhotoHash, fingerprint.photoHash]));
+  const fingerprintCandidates = photoHashCandidates.map((photoHash) => sha256(`${fingerprint.brokerHash}:${photoHash}`));
   return {
     exists: true,
-    fingerprint: sha256(`${sha256(stableJson(broker))}:${sha256(photoRaw)}`)
+    fingerprint: fingerprint.fingerprint,
+    brokerHash: fingerprint.brokerHash,
+    photoHash: fingerprint.photoHash,
+    photoHashCandidates,
+    fingerprintCandidates,
+    broker: fingerprint.broker
   };
 }
 
 async function writeCanonicalBroker(broker, sourceFolder) {
   const info = await inspectBrokerFolder(sourceFolder);
-  const canonical = canonicalBroker(broker);
+  const canonical = await canonicalBroker(broker);
   const brokerFile = path.join(root, "data", "brokers", `${canonical.slug}.json`);
   const photoFile = path.join(root, "assets", "brokers", canonical.slug, "photo.jpg");
   const statusFile = path.join(root, "data", "status", `${canonical.slug}.json`);
@@ -190,6 +196,46 @@ async function writeCanonicalBroker(broker, sourceFolder) {
     lastCommit: currentCommit()
   };
   await writeText(statusFile, `${JSON.stringify(status, null, 2)}\n`);
+}
+
+export async function createBrokerFingerprint(inputBroker, photoInput) {
+  const broker = await canonicalBroker(inputBroker, { forFingerprint: true });
+  const photoHash = await normalizedPhotoHash(photoInput, broker.slug);
+  const brokerHash = sha256(stableJson(broker));
+  return {
+    broker,
+    brokerHash,
+    photoHash,
+    fingerprint: sha256(`${brokerHash}:${photoHash}`)
+  };
+}
+
+function fingerprintsMatch(prepared, origin) {
+  if (!origin.exists || prepared.brokerHash !== origin.brokerHash) return false;
+  if (origin.photoHashCandidates?.includes(prepared.photoHash)) return true;
+  return origin.fingerprintCandidates?.includes(prepared.fingerprint) || origin.fingerprint === prepared.fingerprint;
+}
+
+async function normalizedPhotoHash(photoInput, slug = "broker") {
+  const tempDir = path.join(root, "work", "batch-fingerprints");
+  await fs.mkdir(tempDir, { recursive: true });
+  const safeSlug = String(slug || "broker").replace(/[^a-zA-Z0-9-]/g, "-") || "broker";
+  const sourceFile = path.join(tempDir, `${safeSlug}-${process.pid}-${Date.now()}-source.jpg`);
+  const normalizedFile = path.join(tempDir, `${safeSlug}-${process.pid}-${Date.now()}-normalized.jpg`);
+  try {
+    if (photoInput?.buffer) {
+      await fs.writeFile(sourceFile, photoInput.buffer);
+      await normalizePhoto(sourceFile, normalizedFile);
+    } else if (photoInput?.file) {
+      await normalizePhoto(photoInput.file, normalizedFile);
+    } else {
+      throw new Error("Fingerprint fotografie nemá vstupný súbor ani buffer.");
+    }
+    return await sha256File(normalizedFile);
+  } finally {
+    await fs.rm(sourceFile, { force: true }).catch(() => {});
+    await fs.rm(normalizedFile, { force: true }).catch(() => {});
+  }
 }
 
 async function publicAssetState(slug) {
@@ -284,4 +330,26 @@ function sortObject(value) {
 
 function sha256(value) {
   return crypto.createHash("sha256").update(value).digest("hex");
+}
+
+async function loadCompanySafe() {
+  return await loadCompany();
+}
+
+function trim(value) {
+  return value === null || value === undefined ? "" : String(value).trim();
+}
+
+function normalizeUrl(value) {
+  const text = trim(value);
+  if (!text) return null;
+  try {
+    const url = new URL(text);
+    url.protocol = url.protocol.toLowerCase();
+    url.hostname = url.hostname.toLowerCase();
+    if (url.pathname === "" && !url.search && !url.hash) url.pathname = "/";
+    return url.toString();
+  } catch {
+    return text;
+  }
 }
