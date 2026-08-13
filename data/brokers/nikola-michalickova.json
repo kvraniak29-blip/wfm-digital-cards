@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "nikola-michalickova",
+  "firstName": "Nikola",
+  "lastName": "Michaličková",
+  "displayName": "Nikola Michaličková",
+  "title": "Realitný maklér",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 911 133 366",
+  "phoneE164": "+421911133366",
+  "email": "nikola.michalickova@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421911133366",
+  "photo": "assets/brokers/nikola-michalickova/photo.jpg",
+  "photoPosition": "50% 42%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}
