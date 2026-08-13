@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "isabel-kollarova",
+  "firstName": "Isabel",
+  "lastName": "Kollárová",
+  "displayName": "Isabel Kollárová",
+  "title": "Realitný maklér",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 902 238 278",
+  "phoneE164": "+421902238278",
+  "email": "isabel.kollarova@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421902238278",
+  "photo": "assets/brokers/isabel-kollarova/photo.jpg",
+  "photoPosition": "50% 42%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}

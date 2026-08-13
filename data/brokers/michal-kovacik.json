@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "michal-kovacik",
+  "firstName": "Michal",
+  "lastName": "Kováčik",
+  "displayName": "Michal Kováčik",
+  "title": "Realitný maklér",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 915 268 950",
+  "phoneE164": "+421915268950",
+  "email": "michal.kovacik@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421915268950",
+  "photo": "assets/brokers/michal-kovacik/photo.jpg",
+  "photoPosition": "50% 42%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "miroslav-gono",
+  "firstName": "Miroslav",
+  "lastName": "Gono",
+  "displayName": "Miroslav Gono",
+  "title": "Realitný maklér",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 918 746 927",
+  "phoneE164": "+421918746927",
+  "email": "miroslav.gono@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421918746927",
+  "photo": "assets/brokers/miroslav-gono/photo.jpg",
+  "photoPosition": "50% 42%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}

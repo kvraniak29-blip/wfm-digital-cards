@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "tomas-turcer",
+  "firstName": "Tomáš",
+  "lastName": "Turcer",
+  "displayName": "Tomáš Turcer",
+  "title": "Majiteľ",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 907 625 049",
+  "phoneE164": "+421907625049",
+  "email": "tomas.turcer@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421907625049",
+  "photo": "assets/brokers/tomas-turcer/photo.jpg",
+  "photoPosition": "50% 42%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}

@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "martin-kollar",
+  "firstName": "Martin",
+  "lastName": "Kollár",
+  "displayName": "Martin Kollár",
+  "title": "Majiteľ",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 911 773 747",
+  "phoneE164": "+421911773747",
+  "email": "martin.kollar@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421911773747",
+  "photo": "assets/brokers/martin-kollar/photo.jpg",
+  "photoPosition": "50% 42%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}

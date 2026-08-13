@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "marek-vaclav",
+  "firstName": "Marek",
+  "lastName": "Václav",
+  "displayName": "Marek Václav",
+  "title": "Realitný maklér",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 944 380 545",
+  "phoneE164": "+421944380545",
+  "email": "marek.vaclav@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421944380545",
+  "photo": "assets/brokers/marek-vaclav/photo.jpg",
+  "photoPosition": "45% 0%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}

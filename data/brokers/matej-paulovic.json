@@ -1,0 +1,20 @@
+{
+  "active": true,
+  "slug": "matej-paulovic",
+  "firstName": "Matej",
+  "lastName": "Paulovič",
+  "displayName": "Matej Paulovič",
+  "title": "Majiteľ",
+  "company": "WFM Reality",
+  "phoneDisplay": "+421 902 227 242",
+  "phoneE164": "+421902227242",
+  "email": "matej.paulovic@wfmreality.sk",
+  "website": "https://www.wfmreality.sk/",
+  "whatsapp": "https://wa.me/421902227242",
+  "photo": "assets/brokers/matej-paulovic/photo.jpg",
+  "photoPosition": "50% 42%",
+  "social": {
+    "facebook": "https://www.facebook.com/WFMReality/",
+    "instagram": "https://www.instagram.com/wfmreality.sk/"
+  }
+}
