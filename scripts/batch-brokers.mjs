@@ -1,0 +1,287 @@
+import crypto from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { execFileSync } from "node:child_process";
+import { brokerUrl, deploymentFromEnv, loadDeployment, normalizePhoto, parseArgs, root, sha256File, writeText } from "./lib.mjs";
+import { inspectBrokerFolder } from "./inspect-broker-folder.mjs";
+import { validateBroker } from "./validate-data.mjs";
+
+const args = parseArgs(process.argv.slice(2));
+const command = args._ || process.argv[2];
+
+try {
+  if (command === "scan") {
+    const folder = args.folder || process.argv[3];
+    if (!folder) throw new Error("Použitie: node scripts/batch-brokers.mjs scan --folder <Makléri>");
+    console.log(JSON.stringify(await scanBatch(folder), null, 2));
+  } else if (command === "import") {
+    const folder = args.folder || process.argv[3];
+    const slugs = String(args.slugs || "").split(",").map((value) => value.trim()).filter(Boolean);
+    if (!folder || slugs.length === 0) throw new Error("Použitie: node scripts/batch-brokers.mjs import --folder <Makléri> --slugs slug-a,slug-b");
+    console.log(JSON.stringify(await importBatch(folder, slugs), null, 2));
+  } else {
+    throw new Error("Použite príkaz scan alebo import.");
+  }
+} catch (error) {
+  console.error(`FAIL ${error.message}`);
+  process.exit(1);
+}
+
+export async function scanBatch(parentFolder) {
+  const parent = path.resolve(parentFolder);
+  const stat = await fs.stat(parent).catch(() => null);
+  if (!stat?.isDirectory()) throw new Error(`Nadradený priečinok neexistuje: ${parent}`);
+
+  const entries = (await fs.readdir(parent, { withFileTypes: true }))
+    .filter((entry) => entry.isDirectory())
+    .sort((a, b) => a.name.localeCompare(b.name, "sk"));
+  const brokers = [];
+  const slugMap = new Map();
+  const emailMap = new Map();
+  const phoneMap = new Map();
+
+  for (const entry of entries) {
+    const folder = path.join(parent, entry.name);
+    try {
+      const prepared = await preparedBroker(folder);
+      const brokerErrors = [];
+      validateBroker({ ...prepared.broker, sourceFile: folder }, brokerErrors);
+      if (brokerErrors.length) throw new Error(brokerErrors.join("; "));
+      const origin = await originFingerprint(prepared.broker.slug);
+      const publicState = await publicAssetState(prepared.broker.slug);
+      let classification = "NOT_PUBLISHED";
+      let action = "PUBLISH";
+      let detail = "READY - nový maklér";
+      if (origin.exists) {
+        if (!publicState.ok) {
+          classification = "PUBLISHED_BROKEN";
+          action = "DIAGNOSE";
+          detail = `Publikovaný v Gite, ale verejné súbory nie sú dostupné: ${publicState.detail}`;
+        } else if (origin.fingerprint === prepared.fingerprint) {
+          classification = "PUBLISHED_UP_TO_DATE";
+          action = "SKIP";
+          detail = "SKIP - už publikovaný a aktuálny";
+        } else {
+          classification = "PUBLISHED_OUTDATED";
+          action = "UPDATE";
+          detail = "READY - existujúci maklér má zmeny";
+        }
+      }
+      const item = {
+        folder,
+        displayName: prepared.broker.displayName,
+        slug: prepared.broker.slug,
+        email: prepared.broker.email,
+        phoneE164: prepared.broker.phoneE164,
+        classification,
+        action,
+        detail,
+        fingerprint: prepared.fingerprint,
+        publicUrl: publicUrl(prepared.broker.slug)
+      };
+      brokers.push(item);
+      addSeen(slugMap, item.slug, item);
+      addSeen(emailMap, item.email, item);
+      addSeen(phoneMap, item.phoneE164, item);
+    } catch (error) {
+      brokers.push({
+        folder,
+        displayName: entry.name,
+        slug: "",
+        classification: "INVALID",
+        action: "ERROR",
+        detail: error.message,
+        publicUrl: ""
+      });
+    }
+  }
+
+  markDuplicates(brokers, slugMap, "slug");
+  markDuplicates(brokers, emailMap, "e-mail");
+  markDuplicates(brokers, phoneMap, "telefón");
+  return summarize(parent, brokers);
+}
+
+export async function importBatch(parentFolder, slugs) {
+  const scan = await scanBatch(parentFolder);
+  const wanted = new Set(slugs);
+  const selected = scan.brokers.filter((item) => wanted.has(item.slug));
+  if (selected.length !== slugs.length) throw new Error("Niektorý požadovaný slug sa v batch scan nenašiel.");
+  for (const item of selected) {
+    if (!["NOT_PUBLISHED", "PUBLISHED_OUTDATED", "PUBLISHED_BROKEN"].includes(item.classification)) {
+      throw new Error(`Slug nie je pripravený na publikovanie: ${item.slug} (${item.classification})`);
+    }
+    const prepared = await preparedBroker(item.folder);
+    await writeCanonicalBroker(prepared.broker, item.folder);
+  }
+  return { status: "PASS", imported: selected.map((item) => ({ slug: item.slug, displayName: item.displayName, classification: item.classification })) };
+}
+
+async function preparedBroker(folder) {
+  const info = await inspectBrokerFolder(folder);
+  const broker = canonicalBroker(info.broker);
+  const tempDir = path.join(root, "work", "batch-fingerprints");
+  await fs.mkdir(tempDir, { recursive: true });
+  const tempPhoto = path.join(tempDir, `${broker.slug}-${process.pid}-${Date.now()}.jpg`);
+  try {
+    await normalizePhoto(info.photo, tempPhoto);
+    const photoHash = await sha256File(tempPhoto);
+    const brokerHash = sha256(stableJson(broker));
+    return { folder: info.folder, sourcePhoto: info.photo, broker, photoHash, brokerHash, fingerprint: sha256(`${brokerHash}:${photoHash}`) };
+  } finally {
+    await fs.rm(tempPhoto, { force: true }).catch(() => {});
+  }
+}
+
+function canonicalBroker(input) {
+  const phoneE164 = input.phoneE164 || "";
+  return {
+    active: input.active ?? true,
+    slug: input.slug,
+    firstName: input.firstName,
+    lastName: input.lastName,
+    displayName: input.displayName,
+    title: input.title,
+    company: input.company,
+    phoneDisplay: input.phoneDisplay || phoneE164,
+    phoneE164,
+    email: input.email,
+    website: input.website,
+    whatsapp: input.whatsapp || (phoneE164 ? `https://wa.me/${phoneE164.replace("+", "")}` : ""),
+    photo: `assets/brokers/${input.slug}/photo.jpg`,
+    photoPosition: input.photoPosition || "50% 50%",
+    social: {
+      facebook: input.social?.facebook ?? null,
+      instagram: input.social?.instagram ?? null
+    }
+  };
+}
+
+async function originFingerprint(slug) {
+  const brokerRaw = gitShow(`origin/main:data/brokers/${slug}.json`);
+  const photoRaw = gitShowBuffer(`origin/main:assets/brokers/${slug}/photo.jpg`);
+  if (!brokerRaw || !photoRaw) return { exists: false, fingerprint: "" };
+  const broker = canonicalBroker(JSON.parse(brokerRaw));
+  return {
+    exists: true,
+    fingerprint: sha256(`${sha256(stableJson(broker))}:${sha256(photoRaw)}`)
+  };
+}
+
+async function writeCanonicalBroker(broker, sourceFolder) {
+  const info = await inspectBrokerFolder(sourceFolder);
+  const canonical = canonicalBroker(broker);
+  const brokerFile = path.join(root, "data", "brokers", `${canonical.slug}.json`);
+  const photoFile = path.join(root, "assets", "brokers", canonical.slug, "photo.jpg");
+  const statusFile = path.join(root, "data", "status", `${canonical.slug}.json`);
+  await normalizePhoto(info.photo, photoFile);
+  await writeText(brokerFile, `${JSON.stringify(canonical, null, 2)}\n`);
+  const deployment = deploymentFromEnv("github-pages", await loadDeployment("github-pages"));
+  const status = {
+    slug: canonical.slug,
+    displayName: canonical.displayName,
+    sourceFolder: path.basename(sourceFolder),
+    sourcePhotoHash: await sha256File(info.photo),
+    generatedPhotoHash: await sha256File(photoFile),
+    publicUrl: brokerUrl(deployment, canonical),
+    status: "PASS",
+    version: 1,
+    lastGeneratedAt: new Date().toISOString(),
+    lastCommit: currentCommit()
+  };
+  await writeText(statusFile, `${JSON.stringify(status, null, 2)}\n`);
+}
+
+async function publicAssetState(slug) {
+  if (process.env.WFM_BATCH_SKIP_HTTP === "1") return { ok: true, detail: "HTTP kontrola preskočená testom" };
+  const urls = [publicUrl(slug), `${publicUrl(slug)}photo.jpg`, `${publicUrl(slug)}${slug}.vcf`, `${publicUrl(slug)}qr.png`];
+  try {
+    for (const url of urls) {
+      const response = await fetch(url, { method: "HEAD", signal: AbortSignal.timeout(8000) });
+      if (!response.ok) return { ok: false, detail: `${url} HTTP ${response.status}` };
+    }
+    return { ok: true, detail: "HTTP 200" };
+  } catch (error) {
+    return { ok: false, detail: error.message };
+  }
+}
+
+function summarize(parent, brokers) {
+  const total = brokers.length;
+  const skipped = brokers.filter((item) => item.classification === "PUBLISHED_UP_TO_DATE").length;
+  const nextNew = brokers.filter((item) => item.classification === "NOT_PUBLISHED").length;
+  const updated = brokers.filter((item) => item.classification === "PUBLISHED_OUTDATED").length;
+  const broken = brokers.filter((item) => item.classification === "PUBLISHED_BROKEN").length;
+  const invalid = brokers.filter((item) => item.classification === "INVALID").length;
+  return {
+    status: "PASS",
+    folder: parent,
+    total,
+    upToDate: skipped,
+    new: nextNew,
+    updated,
+    broken,
+    invalid,
+    publishable: nextNew + updated + broken,
+    brokers
+  };
+}
+
+function addSeen(map, key, item) {
+  if (!key) return;
+  if (!map.has(key)) map.set(key, []);
+  map.get(key).push(item);
+}
+
+function markDuplicates(brokers, map, label) {
+  for (const [key, items] of map.entries()) {
+    if (items.length < 2) continue;
+    for (const item of items) {
+      item.classification = "INVALID";
+      item.action = "ERROR";
+      item.detail = `Duplicitný ${label}: ${key}`;
+    }
+  }
+}
+
+function gitShow(spec) {
+  try {
+    return execFileSync("git", ["show", spec], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return "";
+  }
+}
+
+function gitShowBuffer(spec) {
+  try {
+    return execFileSync("git", ["show", spec], { cwd: root, encoding: "buffer", stdio: ["ignore", "pipe", "ignore"] });
+  } catch {
+    return null;
+  }
+}
+
+function currentCommit() {
+  try {
+    return execFileSync("git", ["rev-parse", "--short", "HEAD"], { cwd: root, encoding: "utf8" }).trim();
+  } catch {
+    return "";
+  }
+}
+
+function publicUrl(slug) {
+  return `https://kvraniak29-blip.github.io/wfm-digital-cards/${slug}/`;
+}
+
+function stableJson(value) {
+  return JSON.stringify(sortObject(value));
+}
+
+function sortObject(value) {
+  if (Array.isArray(value)) return value.map(sortObject);
+  if (!value || typeof value !== "object") return value;
+  return Object.fromEntries(Object.keys(value).sort().map((key) => [key, sortObject(value[key])]));
+}
+
+function sha256(value) {
+  return crypto.createHash("sha256").update(value).digest("hex");
+}
