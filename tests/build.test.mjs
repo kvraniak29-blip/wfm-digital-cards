@@ -12,6 +12,7 @@ import { validateAll, validateBranding, validatePhotos } from "../scripts/valida
 import { parseVCard } from "../scripts/vcard-parser.mjs";
 import { createBatchPlanHash, createBrokerFingerprint } from "../scripts/batch-brokers.mjs";
 import { analyzePhotoCrop, calculateFaceObjectPosition, calibrateBrokerPhotos } from "../scripts/photo-crop.mjs";
+import { approveBroker, assertFreshReview, canFinalizeReview, createApprovedCalibration, createInitialReviewState, loadReviewState, sanitizeReviewState, saveReviewState, setDecision, setManualPosition } from "../scripts/photo-review-server.mjs";
 
 const results = [];
 const realKristianSlug = "kristian-vraniak";
@@ -599,6 +600,100 @@ await test("calibration scan je read-only a vytvorí current/suggested review", 
   await fs.access(path.join(reviewDir, "index.html"));
 });
 
+await test("photo review state sa uloží, načíta a obnoví po reload-e", async () => {
+  const report = makePhotoReviewTestReport(3);
+  const stateFile = path.join(workRoot, `photo-review-state-${Date.now()}.json`);
+  const state = createInitialReviewState(report);
+  approveBroker(state, report.brokers[0].slug);
+  await saveReviewState(stateFile, state);
+  const reloaded = await loadReviewState(stateFile, report);
+  assert.equal(reloaded.brokers[0].approved, true);
+  assert.equal(reloaded.brokers.length, 3);
+});
+
+await test("photo review KEEP použije aktuálnu pozíciu", async () => {
+  const report = makePhotoReviewTestReport(1);
+  const state = createInitialReviewState(report);
+  setDecision(state, report.brokers[0].slug, "KEEP");
+  assert.equal(state.brokers[0].final, "50% 42%");
+  assert.equal(state.brokers[0].decision, "KEEP");
+  assert.equal(state.brokers[0].approved, false);
+});
+
+await test("photo review APPLY_SUGGESTED použije návrh", async () => {
+  const report = makePhotoReviewTestReport(1);
+  const state = createInitialReviewState(report);
+  setDecision(state, report.brokers[0].slug, "APPLY_SUGGESTED");
+  assert.equal(state.brokers[0].final, "50% 35%");
+  assert.equal(state.brokers[0].decision, "APPLY_SUGGESTED");
+});
+
+await test("photo review MANUAL_ADJUST zo slidera zmení final a resetuje approval", async () => {
+  const report = makePhotoReviewTestReport(1);
+  const state = createInitialReviewState(report);
+  approveBroker(state, report.brokers[0].slug);
+  setManualPosition(state, report.brokers[0].slug, 47.5, 31);
+  assert.equal(state.brokers[0].final, "47.5% 31%");
+  assert.equal(state.brokers[0].decision, "MANUAL_ADJUST");
+  assert.equal(state.brokers[0].approved, false);
+});
+
+await test("photo review completion povoľuje finalize až pri 12/12", async () => {
+  const report = makePhotoReviewTestReport(12);
+  const state = createInitialReviewState(report);
+  for (const broker of report.brokers.slice(0, 11)) approveBroker(state, broker.slug);
+  assert.equal(canFinalizeReview(state, report), false);
+  approveBroker(state, report.brokers[11].slug);
+  assert.equal(canFinalizeReview(state, report), true);
+});
+
+await test("photo review approved output obsahuje iba schválenú kalibráciu", async () => {
+  const report = makePhotoReviewTestReport(2);
+  const state = createInitialReviewState(report);
+  setDecision(state, report.brokers[0].slug, "KEEP");
+  setManualPosition(state, report.brokers[1].slug, 44.5, 33);
+  for (const broker of report.brokers) approveBroker(state, broker.slug);
+  const approved = createApprovedCalibration(state, report, "2026-08-14T00:00:00.000Z");
+  assert.equal(approved.status, "APPROVED");
+  assert.deepEqual(approved.brokers.map((item) => item.slug), ["photo-review-test-1", "photo-review-test-2"]);
+  assert.equal(approved.brokers[1].photoPosition, "44.5% 33%");
+  assert.ok(!JSON.stringify(approved).includes("data/brokers"));
+});
+
+await test("photo review nemení produkčné broker dáta", async () => {
+  const before = await captureProtectedBrokerFiles();
+  const report = makePhotoReviewTestReport(2);
+  const stateFile = path.join(workRoot, `photo-review-no-production-${Date.now()}.json`);
+  const state = createInitialReviewState(report);
+  setManualPosition(state, report.brokers[0].slug, 46, 32);
+  await saveReviewState(stateFile, state);
+  await assertProtectedBrokerFilesUnchanged(before);
+});
+
+await test("photo review stale ochrana zachytí zmenenú fotografiu", async () => {
+  const dir = path.join(workRoot, `photo-review-stale-${Date.now()}`);
+  await fs.mkdir(dir, { recursive: true });
+  const photoFile = path.join(dir, "photo.jpg");
+  await fs.copyFile(await makeSyntheticFacePhoto("review-stale-a", { width: 220, height: 220, cx: 110, cy: 95 }), photoFile);
+  const report = makePhotoReviewTestReport(1, { photoFile, photoHash: await sha256File(photoFile) });
+  assert.equal((await assertFreshReview(report)).ok, true);
+  await fs.copyFile(await makeSyntheticFacePhoto("review-stale-b", { width: 220, height: 220, cx: 150, cy: 95 }), photoFile);
+  const stale = await assertFreshReview(report);
+  assert.equal(stale.ok, false);
+  assert.equal(stale.stale[0].code || stale.stale[0].field, "photoHash");
+});
+
+await test("photo review malformed state bezpečne spadne na initial state", async () => {
+  const report = makePhotoReviewTestReport(2);
+  const stateFile = path.join(workRoot, `photo-review-malformed-${Date.now()}.json`);
+  await fs.writeFile(stateFile, "{ toto nie je json", "utf8");
+  const state = await loadReviewState(stateFile, report);
+  assert.equal(state.brokers.length, 2);
+  assert.equal(state.brokers[0].approved, false);
+  const sanitized = sanitizeReviewState({ brokers: [{ slug: report.brokers[0].slug, final: "999% bad", decision: "BAD", approved: true }] }, report);
+  assert.equal(sanitized.brokers[0].final, "50% 50%");
+  assert.equal(sanitized.brokers[0].approved, false);
+});
 await test("batch fingerprint ignoruje phoneDisplay formatting", async () => {
   const { photo } = await makeFingerprintPhotos("phone-display");
   const source = await fingerprintForBroker({ phoneDisplay: "+421904882685" }, photo);
@@ -1041,6 +1136,32 @@ function protectedFile(slug, relativePath) {
   return { slug, relativePath };
 }
 
+function makePhotoReviewTestReport(count, options = {}) {
+  const brokers = Array.from({ length: count }, (_, index) => {
+    const slug = `photo-review-test-${index + 1}`;
+    return {
+      displayName: `Photo Review Test ${index + 1}`,
+      slug,
+      photoFile: options.photoFile || "",
+      currentPosition: "50% 42%",
+      suggestedPosition: index === 0 ? "50% 35%" : "50% 45%",
+      confidence: 0.91,
+      mode: index === 0 ? "AUTO" : "MANUAL",
+      recommendation: index === 0 ? "AUTO_CHANGE" : "MANUAL_KEEP",
+      status: "AUTO",
+      detail: "test",
+      face: null,
+      image: null,
+      brokerFingerprint: `broker-fingerprint-${index + 1}`,
+      photoHash: options.photoHash || `photo-hash-${index + 1}`
+    };
+  });
+  return { version: 1, folder: "test", total: count, brokers };
+}
+
+async function sha256File(file) {
+  return crypto.createHash("sha256").update(await fs.readFile(file)).digest("hex");
+}
 async function assertProtectedBrokerFilesUnchanged(snapshot) {
   for (const item of snapshot) {
     const file = path.join(root, item.relativePath);
@@ -1147,3 +1268,4 @@ async function getFreePort() {
 function connectProbeServer() {
   return createServer();
 }
+

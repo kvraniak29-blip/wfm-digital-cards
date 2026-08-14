@@ -1,3 +1,4 @@
+import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
@@ -239,13 +240,18 @@ async function calibrateBrokerFolder(folder) {
   const photos = files.filter((file) => /\.(jpe?g|png)$/i.test(file));
   if (vcfs.length !== 1) throw new Error(`Priečinok musí obsahovať presne jeden VCF súbor. Nájdené: ${vcfs.length}`);
   if (photos.length !== 1) throw new Error(`Priečinok musí obsahovať presne jednu fotografiu JPG, JPEG alebo PNG. Nájdené: ${photos.length}`);
-  const parsed = parseVCard(await fs.readFile(path.join(folder, vcfs[0]), "utf8"));
-  const overrides = await readOptionalJson(path.join(folder, "broker.json"));
+  const vcfFile = path.join(folder, vcfs[0]);
+  const photoFile = path.join(folder, photos[0]);
+  const brokerJsonFile = path.join(folder, "broker.json");
+  const parsed = parseVCard(await fs.readFile(vcfFile, "utf8"));
+  const overrides = await readOptionalJson(brokerJsonFile);
   const displayName = overrides.displayName || parsed.displayName || path.basename(folder);
   const slug = overrides.slug || slugify(displayName);
   const currentPosition = normalizePhotoPosition(overrides.photoPosition || "50% 50%");
   const explicitManual = String(overrides.photoPositionMode || "").toLowerCase() === "manual" || Boolean(overrides.photoPosition);
-  const analysis = await analyzePhotoCrop(path.join(folder, photos[0]), { fallback: currentPosition });
+  const analysis = await analyzePhotoCrop(photoFile, { fallback: currentPosition });
+  const photoHash = await fileSha256(photoFile);
+  const brokerFingerprint = await createSourceFingerprint({ folder, vcfFile, brokerJsonFile, currentPosition, slug, displayName });
   const suggestedPosition = analysis.photoPosition;
   const recommendation = analysis.status !== "AUTO"
     ? "NEEDS_REVIEW"
@@ -258,7 +264,7 @@ async function calibrateBrokerFolder(folder) {
     folder,
     displayName,
     slug,
-    photoFile: path.join(folder, photos[0]),
+    photoFile,
     currentPosition,
     suggestedPosition,
     confidence: analysis.confidence,
@@ -267,13 +273,16 @@ async function calibrateBrokerFolder(folder) {
     status: analysis.status,
     detail: analysis.message,
     face: analysis.face,
-    image: analysis.image
+    image: analysis.image,
+    brokerFingerprint,
+    photoHash
   };
 }
 
 async function writePhotoReview(reviewDir, brokers) {
   const outDir = path.resolve(reviewDir);
-  await fs.rm(outDir, { recursive: true, force: true });
+  await fs.mkdir(outDir, { recursive: true });
+  await fs.rm(path.join(outDir, "assets"), { recursive: true, force: true });
   await fs.mkdir(path.join(outDir, "assets"), { recursive: true });
   const cards = [];
   for (const broker of brokers) {
@@ -425,6 +434,22 @@ function clamp(value, min, max) {
   return Math.min(max, Math.max(min, value));
 }
 
+async function fileSha256(file) {
+  return crypto.createHash("sha256").update(await fs.readFile(file)).digest("hex");
+}
+
+async function createSourceFingerprint({ folder, vcfFile, brokerJsonFile, currentPosition, slug, displayName }) {
+  const brokerJsonHash = await fileSha256(brokerJsonFile).catch(() => "");
+  const vcfHash = await fileSha256(vcfFile).catch(() => "");
+  return crypto.createHash("sha256").update(JSON.stringify({
+    folderName: path.basename(folder),
+    slug,
+    displayName,
+    currentPosition,
+    brokerJsonHash,
+    vcfHash
+  })).digest("hex");
+}
 async function readOptionalJson(file) {
   try {
     return JSON.parse(await fs.readFile(file, "utf8"));
@@ -442,3 +467,4 @@ function escapeHtml(value) {
     "'": "&#39;"
   })[char]);
 }
+
