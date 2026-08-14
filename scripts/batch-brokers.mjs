@@ -32,6 +32,8 @@ if (isMain) {
 }
 
 export async function scanBatch(parentFolder) {
+  await fetchOriginMain();
+  const baseSha = currentOriginMainSha();
   const parent = path.resolve(parentFolder);
   const stat = await fs.stat(parent).catch(() => null);
   if (!stat?.isDirectory()) throw new Error(`Nadradený priečinok neexistuje: ${parent}`);
@@ -103,7 +105,7 @@ export async function scanBatch(parentFolder) {
   markDuplicates(brokers, slugMap, "slug");
   markDuplicates(brokers, emailMap, "e-mail");
   markDuplicates(brokers, phoneMap, "telefón");
-  return summarize(parent, brokers);
+  return summarize(parent, brokers, baseSha);
 }
 
 export async function importBatch(parentFolder, slugs) {
@@ -252,16 +254,18 @@ async function publicAssetState(slug) {
   }
 }
 
-function summarize(parent, brokers) {
+function summarize(parent, brokers, baseSha = "") {
   const total = brokers.length;
   const skipped = brokers.filter((item) => item.classification === "PUBLISHED_UP_TO_DATE").length;
   const nextNew = brokers.filter((item) => item.classification === "NOT_PUBLISHED").length;
   const updated = brokers.filter((item) => item.classification === "PUBLISHED_OUTDATED").length;
   const broken = brokers.filter((item) => item.classification === "PUBLISHED_BROKEN").length;
   const invalid = brokers.filter((item) => item.classification === "INVALID").length;
+  const publishableItems = brokers.filter((item) => ["NOT_PUBLISHED", "PUBLISHED_OUTDATED", "PUBLISHED_BROKEN"].includes(item.classification));
   return {
     status: "PASS",
     folder: parent,
+    baseSha,
     total,
     upToDate: skipped,
     new: nextNew,
@@ -269,8 +273,22 @@ function summarize(parent, brokers) {
     broken,
     invalid,
     publishable: nextNew + updated + broken,
+    publishableSlugs: publishableItems.map((item) => item.slug).sort((a, b) => a.localeCompare(b)),
+    planHash: createBatchPlanHash(publishableItems),
     brokers
   };
+}
+
+export function createBatchPlanHash(items) {
+  const plan = Array.from(items || [])
+    .map((item) => ({
+      slug: String(item.slug || ""),
+      classification: String(item.classification || ""),
+      action: String(item.action || ""),
+      fingerprint: String(item.fingerprint || "")
+    }))
+    .sort((a, b) => a.slug.localeCompare(b.slug));
+  return sha256(stableJson(plan));
 }
 
 function addSeen(map, key, item) {
@@ -295,6 +313,24 @@ function gitShow(spec) {
     return execFileSync("git", ["show", spec], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] });
   } catch {
     return "";
+  }
+}
+
+function fetchOriginMain() {
+  try {
+    execFileSync("git", ["fetch", "origin", "main"], { cwd: root, stdio: ["ignore", "pipe", "pipe"] });
+  } catch (error) {
+    const detail = error.stderr ? String(error.stderr).trim() : error.message;
+    throw new Error(`Nepodarilo sa aktualizovať origin/main.${detail ? ` ${detail}` : ""}`);
+  }
+}
+
+function currentOriginMainSha() {
+  try {
+    return execFileSync("git", ["rev-parse", "origin/main"], { cwd: root, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  } catch (error) {
+    const detail = error.stderr ? String(error.stderr).trim() : error.message;
+    throw new Error(`Nepodarilo sa zistiť origin/main SHA.${detail ? ` ${detail}` : ""}`);
   }
 }
 

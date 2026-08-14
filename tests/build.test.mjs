@@ -10,7 +10,7 @@ import { PNG } from "pngjs";
 import { loadBrokers, loadCompany, readJson, root, slugify } from "../scripts/lib.mjs";
 import { validateAll, validateBranding, validatePhotos } from "../scripts/validate-data.mjs";
 import { parseVCard } from "../scripts/vcard-parser.mjs";
-import { createBrokerFingerprint } from "../scripts/batch-brokers.mjs";
+import { createBatchPlanHash, createBrokerFingerprint } from "../scripts/batch-brokers.mjs";
 
 const results = [];
 const realKristianSlug = "kristian-vraniak";
@@ -57,6 +57,7 @@ await test("Windows PowerShell generátor je uložený ako UTF-8 BOM", async () 
   assert.ok(text.includes("BatchDiscoverySelfTest"));
   assert.ok(text.includes("BatchAllowlistSelfTest"));
   assert.ok(text.includes("BatchResultFileSelfTest"));
+  assert.ok(text.includes("BatchEmptyCollectionSelfTest"));
   assert.ok(text.includes("Vybrať priečinok s maklérmi"));
   assert.ok(text.includes("Skontrolovať všetkých"));
   assert.ok(text.includes("Vygenerovať a publikovať všetkých pripravených"));
@@ -423,6 +424,67 @@ await test("batch helper neobsahuje reálny GitHub PR ani merge v scan/import ce
   assert.ok(text.includes("PUBLISHED_BROKEN"));
   assert.ok(!text.includes("gh pr create"));
   assert.ok(!text.includes("gh pr merge"));
+});
+
+await test("batch scan vracia baseSha, planHash a publishableSlugs", async () => {
+  const base = path.join(workRoot, `batch-empty-scan-${Date.now()}`);
+  await fs.mkdir(base, { recursive: true });
+  const oldSkipHttp = process.env.WFM_BATCH_SKIP_HTTP;
+  process.env.WFM_BATCH_SKIP_HTTP = "1";
+  try {
+    const output = execFileSync(process.execPath, ["scripts/batch-brokers.mjs", "scan", "--folder", base], { cwd: root, encoding: "utf8" });
+    const scan = JSON.parse(output);
+    assert.equal(scan.status, "PASS");
+    assert.match(scan.baseSha, /^[0-9a-f]{40}$/);
+    assert.match(scan.planHash, /^[0-9a-f]{64}$/);
+    assert.deepEqual(scan.publishableSlugs, []);
+    assert.equal(scan.publishable, 0);
+  } finally {
+    if (oldSkipHttp === undefined) delete process.env.WFM_BATCH_SKIP_HTTP;
+    else process.env.WFM_BATCH_SKIP_HTTP = oldSkipHttp;
+    await fs.rm(base, { recursive: true, force: true });
+  }
+});
+
+await test("batch planHash zachytí rovnaký počet ale iný plán", async () => {
+  const planA = createBatchPlanHash([
+    { slug: "a", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-a" },
+    { slug: "b", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-b" }
+  ]);
+  const planB = createBatchPlanHash([
+    { slug: "a", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-a" },
+    { slug: "c", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-c" }
+  ]);
+  assert.notEqual(planA, planB);
+});
+
+await test("batch planHash je deterministický a zahŕňa classification action fingerprint", async () => {
+  const planA = createBatchPlanHash([
+    { slug: "b", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-b" },
+    { slug: "a", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-a" }
+  ]);
+  const planB = createBatchPlanHash([
+    { slug: "a", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-a" },
+    { slug: "b", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-b" }
+  ]);
+  const planChanged = createBatchPlanHash([
+    { slug: "a", classification: "PUBLISHED_OUTDATED", action: "UPDATE", fingerprint: "fp-a" },
+    { slug: "b", classification: "NOT_PUBLISHED", action: "PUBLISH", fingerprint: "fp-b" }
+  ]);
+  assert.equal(planA, planB);
+  assert.notEqual(planA, planChanged);
+});
+
+await test("PowerShell batch preflight pokrýva stale SHA a zero publishable no-op", async () => {
+  const text = await fs.readFile(path.join(root, "tools", "WFM-Card-Generator.ps1"), "utf8");
+  assert.ok(text.includes("ExpectedBatchBaseSha"));
+  assert.ok(text.includes("ExpectedBatchPlanHash"));
+  assert.ok(text.includes("PREFLIGHT_REFRESH"));
+  assert.ok(text.includes("RESCAN_REQUIRED"));
+  assert.ok(text.includes("Všetci makléri sú už publikovaní a aktuálni."));
+  assert.ok(text.includes("New-BatchNoOpResult"));
+  assert.ok(text.includes("New-BatchRescanRequiredResult"));
+  assert.ok(text.includes("BatchEmptyCollectionSelfTest"));
 });
 
 await test("batch fingerprint ignoruje phoneDisplay formatting", async () => {
