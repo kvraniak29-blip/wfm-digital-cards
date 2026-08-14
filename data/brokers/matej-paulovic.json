@@ -12,9 +12,10 @@
   "website": "https://www.wfmreality.sk/",
   "whatsapp": "https://wa.me/421902227242",
   "photo": "assets/brokers/matej-paulovic/photo.jpg",
-  "photoPosition": "50% 42%",
+  "photoPosition": "50% 0%",
   "social": {
     "facebook": "https://www.facebook.com/WFMReality/",
     "instagram": "https://www.instagram.com/wfmreality.sk/"
-  }
+  },
+  "photoPositionMode": "manual"
 }

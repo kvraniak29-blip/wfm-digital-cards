@@ -12,9 +12,10 @@
   "website": "https://www.wfmreality.sk/",
   "whatsapp": "https://wa.me/421904882685",
   "photo": "assets/brokers/jakub-svec/photo.jpg",
-  "photoPosition": "50% 50%",
+  "photoPosition": "50% 32%",
   "social": {
     "facebook": null,
     "instagram": null
-  }
+  },
+  "photoPositionMode": "manual"
 }
