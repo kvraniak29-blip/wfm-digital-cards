@@ -152,7 +152,6 @@ async function canonicalBroker(input, options = {}) {
     whatsapp: normalizeUrl(phoneE164 ? `https://wa.me/${phoneE164.replace("+", "")}` : input.whatsapp),
     photo: `assets/brokers/${trim(input.slug)}/photo.jpg`,
     photoPosition: trim(input.photoPosition || "50% 50%"),
-    photoPositionMode: normalizePhotoPositionMode(input.photoPositionMode, input.photoPosition),
     social: {
       facebook: normalizeUrl(social.facebook || company.facebook || null),
       instagram: normalizeUrl(social.instagram || company.instagram || null)
