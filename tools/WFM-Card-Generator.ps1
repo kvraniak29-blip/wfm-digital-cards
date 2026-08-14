@@ -15,12 +15,15 @@ param(
     [switch]$BatchDiscoverySelfTest,
     [switch]$BatchAllowlistSelfTest,
     [switch]$BatchResultFileSelfTest,
+    [switch]$BatchEmptyCollectionSelfTest,
     [switch]$PublicPreview404SelfTest,
     [string]$BatchFolder,
     [string]$OverrideFile,
     [string]$ResultFile,
     [switch]$SkipInvalid,
-    [switch]$SkipImportTests
+    [switch]$SkipImportTests,
+    [string]$ExpectedBatchBaseSha,
+    [string]$ExpectedBatchPlanHash
 )
 
 Set-StrictMode -Version Latest
@@ -86,7 +89,7 @@ function Write-ResultFile {
         status = $Status
         mode = $Mode
         slug = $Slug
-        published = $Published
+        published = [bool]$Published
         message = $Message
         detail = $Detail
         phase = $Phase
@@ -100,7 +103,7 @@ function Write-ResultFile {
         logFile = $LogFile
     }
     if ($Batch) {
-        foreach ($name in @('total','new','updated','skipped','invalid','published','brokers')) {
+        foreach ($name in @('total','new','updated','skipped','invalid','published','publishedCount','publishable','upToDate','broken','baseSha','planHash','previousBaseSha','previousPlanHash','brokers')) {
             if ($Batch.PSObject.Properties.Name -contains $name) { $result[$name] = $Batch.$name }
         }
     }
@@ -494,7 +497,7 @@ function Get-PublishAllowedPaths {
 }
 
 function Get-PublishAllowedPathsForSlugs {
-    param([Parameter(Mandatory)][string[]]$Slugs)
+    param([Parameter(Mandatory)][AllowEmptyCollection()][string[]]$Slugs)
     $paths = New-Object 'System.Collections.Generic.List[string]'
     foreach ($slug in $Slugs) {
         foreach ($path in (Get-PublishAllowedPaths $slug)) { [void]$paths.Add($path) }
@@ -591,6 +594,91 @@ function Invoke-BatchBrokerTool {
 function Get-BatchScan {
     param([Parameter(Mandatory)][string]$Folder)
     return Invoke-BatchBrokerTool -WorkingDirectory $ProjectRoot -Arguments @('scan', '--folder', $Folder)
+}
+
+function Get-BatchScanCounts {
+    param([Parameter(Mandatory)]$Scan)
+    return [pscustomobject]@{
+        total = [int]$Scan.total
+        new = [int]$Scan.new
+        updated = [int]$Scan.updated
+        skipped = [int]$Scan.upToDate
+        invalid = [int]$Scan.invalid
+        broken = [int]$Scan.broken
+        publishable = [int]$Scan.publishable
+        baseSha = [string]$Scan.baseSha
+        planHash = [string]$Scan.planHash
+        brokers = @($Scan.brokers)
+    }
+}
+
+function New-BatchNoOpResult {
+    param(
+        [Parameter(Mandatory)]$Scan,
+        [string]$Phase = 'PREFLIGHT',
+        [string]$PreviousBaseSha = '',
+        [string]$PreviousPlanHash = ''
+    )
+    $counts = Get-BatchScanCounts -Scan $Scan
+    return [pscustomobject]@{
+        status = 'PASS'
+        published = $false
+        message = 'Všetci makléri sú už publikovaní a aktuálni.'
+        phase = $Phase
+        publishBranch = ''
+        prNumber = ''
+        prUrl = ''
+        headSha = ''
+        mergeSha = ''
+        workflowRunUrl = ''
+        brokers = @()
+        total = $counts.total
+        new = $counts.new
+        updated = $counts.updated
+        skipped = $counts.skipped
+        invalid = $counts.invalid
+        broken = $counts.broken
+        publishable = $counts.publishable
+        publishedCount = 0
+        baseSha = $counts.baseSha
+        planHash = $counts.planHash
+        previousBaseSha = $PreviousBaseSha
+        previousPlanHash = $PreviousPlanHash
+    }
+}
+
+function New-BatchRescanRequiredResult {
+    param(
+        [Parameter(Mandatory)]$Scan,
+        [string]$PreviousBaseSha = '',
+        [string]$PreviousPlanHash = ''
+    )
+    $counts = Get-BatchScanCounts -Scan $Scan
+    return [pscustomobject]@{
+        status = 'RESCAN_REQUIRED'
+        published = $false
+        message = 'Stav origin/main sa zmenil. Batch plán bol obnovený.'
+        phase = 'PREFLIGHT_REFRESH'
+        publishBranch = ''
+        prNumber = ''
+        prUrl = ''
+        headSha = ''
+        mergeSha = ''
+        workflowRunUrl = ''
+        brokers = @($Scan.brokers)
+        total = $counts.total
+        new = $counts.new
+        updated = $counts.updated
+        skipped = $counts.skipped
+        invalid = $counts.invalid
+        broken = $counts.broken
+        publishable = $counts.publishable
+        publishedCount = 0
+        baseSha = $counts.baseSha
+        planHash = $counts.planHash
+        previousBaseSha = $PreviousBaseSha
+        previousPlanHash = $PreviousPlanHash
+    }
 }
 
 function Get-BatchPublishItems {
@@ -745,7 +833,7 @@ function Get-PublicPreviewMessage {
 
 function Invoke-IsolatedPublishCore {
     param(
-        [Parameter(Mandatory)][object[]]$Items,
+        [Parameter(Mandatory)][AllowEmptyCollection()][object[]]$Items,
         [Parameter(Mandatory)][string]$Mode,
         [string]$SourceParentFolder
     )
@@ -928,10 +1016,22 @@ function Invoke-IsolatedPublish {
 function Invoke-IsolatedBatchPublish {
     param(
         [Parameter(Mandatory)][string]$Folder,
-        [bool]$SkipInvalid = $false
+        [bool]$SkipInvalid = $false,
+        [string]$ExpectedBaseSha = '',
+        [string]$ExpectedPlanHash = ''
     )
     $scan = Get-BatchScan $Folder
     $items = @(Get-BatchPublishItems -Scan $scan -SkipInvalid $SkipInvalid)
+    $planChanged = $false
+    if ($ExpectedBaseSha -and $ExpectedBaseSha -ne [string]$scan.baseSha) { $planChanged = $true }
+    if ($ExpectedPlanHash -and $ExpectedPlanHash -ne [string]$scan.planHash) { $planChanged = $true }
+    if ($items.Count -eq 0) {
+        $phase = if ($planChanged) { 'PREFLIGHT_REFRESH' } else { 'PREFLIGHT' }
+        return New-BatchNoOpResult -Scan $scan -Phase $phase -PreviousBaseSha $ExpectedBaseSha -PreviousPlanHash $ExpectedPlanHash
+    }
+    if ($planChanged) {
+        return New-BatchRescanRequiredResult -Scan $scan -PreviousBaseSha $ExpectedBaseSha -PreviousPlanHash $ExpectedPlanHash
+    }
     return Invoke-IsolatedPublishCore -Items $items -Mode 'BATCH' -SourceParentFolder $Folder
 }
 
@@ -1354,6 +1454,8 @@ function Start-Gui {
             $invalid = [int]$script:LastBatchScan.invalid
             if ($invalid -gt 0) {
                 $status.Text = "FAIL Hromadné publikovanie bolo zastavené. Opravte $invalid chybný priečinok."
+            } elseif ([int]$script:LastBatchScan.publishable -eq 0) {
+                $status.Text = 'PASS Všetci makléri sú už publikovaní a aktuálni.'
             } else {
                 $status.Text = "PASS Batch preflight dokončený. Na publikovanie: $($script:LastBatchScan.publishable)"
             }
@@ -1626,7 +1728,9 @@ function Start-Gui {
                 '-BatchFolder', $script:LastBatchFolder,
                 '-Publish',
                 '-ResultFile', $script:GenerationResultFile,
-                '-Silent'
+                '-Silent',
+                '-ExpectedBatchBaseSha', ([string]$script:LastBatchScan.baseSha),
+                '-ExpectedBatchPlanHash', ([string]$script:LastBatchScan.planHash)
             )
             if ($batchSkipInvalid.Checked) { $arguments += '-SkipInvalid' }
 
@@ -1656,12 +1760,23 @@ function Start-Gui {
                         $status.Text = "FAIL Batch skončil bez ResultFile. ExitCode=$exitCode`nLog: $LogFile"
                         return
                     }
+                    if ($result.status -eq 'RESCAN_REQUIRED') {
+                        $script:LastBatchScan = $result
+                        Update-BatchGrid $script:LastBatchScan
+                        $status.Text = "PASS $($result.message) Skontrolujte obnovený plán a potvrďte publikovanie znova."
+                        return
+                    }
                     if ($exitCode -ne 0 -or $result.status -ne 'PASS') {
                         $status.Text = Format-ResultFailureForGui $result
                         return
                     }
                     $status.Text = "PASS $($result.message)"
-                    $batchSummary.Text = "Batch PASS | Publikované: $($result.published) | PR: $($result.prUrl)"
+                    if (-not [bool]$result.published) {
+                        Run-BatchScan
+                        $status.Text = "PASS $($result.message)"
+                    } else {
+                        $batchSummary.Text = "Batch PASS | Publikované: $($result.publishedCount) | PR: $($result.prUrl)"
+                    }
                     if ($script:GenerationResultFile -and (Test-Path -LiteralPath $script:GenerationResultFile)) {
                         Remove-Item -LiteralPath $script:GenerationResultFile -Force
                     }
@@ -2135,7 +2250,12 @@ function Invoke-BatchResultFileSelfTest {
         updated = 1
         skipped = 1
         invalid = 0
+        broken = 0
         published = 2
+        publishedCount = 2
+        publishable = 2
+        baseSha = 'base-sha-test'
+        planHash = 'plan-hash-test'
         brokers = @(
             [pscustomobject]@{ slug = 'batch-a'; displayName = 'Batch A'; classification = 'NOT_PUBLISHED'; result = 'PASS'; publicUrl = Get-PublicBrokerUrl 'batch-a' },
             [pscustomobject]@{ slug = 'batch-b'; displayName = 'Batch B'; classification = 'PUBLISHED_OUTDATED'; result = 'PASS'; publicUrl = Get-PublicBrokerUrl 'batch-b' }
@@ -2144,12 +2264,48 @@ function Invoke-BatchResultFileSelfTest {
     Write-ResultFile -Path $file -Status 'PASS' -Slug '' -Published $true -Message 'Batch PASS' -Mode 'BATCH' -Batch $batch -Phase 'VERIFY'
     $result = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
     if ($result.mode -ne 'BATCH') { throw 'Batch ResultFile nemá mode=BATCH.' }
-    foreach ($name in @('total','new','updated','skipped','invalid','published','brokers','logFile')) {
+    foreach ($name in @('total','new','updated','skipped','invalid','broken','published','publishedCount','publishable','baseSha','planHash','brokers','logFile')) {
         if ($result.PSObject.Properties.Name -notcontains $name) { throw "Batch ResultFile neobsahuje $name" }
     }
     Remove-Item -LiteralPath $file -Force
     Write-Log 'PASS BatchResultFileSelfTest'
     if (-not $Silent) { Write-Host 'PASS BatchResultFileSelfTest' }
+}
+
+function Invoke-BatchEmptyCollectionSelfTest {
+    $paths = @(Get-PublishAllowedPathsForSlugs -Slugs @())
+    if ($paths.Count -ne 0) { throw "Prázdny batch allowlist vrátil neočakávané cesty: $($paths -join ',')" }
+    try {
+        Invoke-IsolatedPublishCore -Items @() -Mode 'BATCH' -SourceParentFolder $ProjectRoot | Out-Null
+        throw 'Prázdny Invoke-IsolatedPublishCore mal skončiť bezpečnou chybou bez binding exception.'
+    } catch {
+        if ($_.Exception.Message -match 'Cannot bind argument to parameter') { throw }
+        if ($_.Exception.Message -notmatch 'Nie je čo publikovať') { throw }
+    }
+    $file = Join-Path $LogsDir ("batch-empty-selftest-{0}.json" -f (Get-Date -Format 'yyyyMMddHHmmssfff'))
+    $batch = [pscustomobject]@{
+        total = 12
+        new = 0
+        updated = 0
+        skipped = 12
+        invalid = 0
+        broken = 0
+        published = 0
+        publishedCount = 0
+        publishable = 0
+        baseSha = 'base-sha-empty'
+        planHash = 'plan-hash-empty'
+        brokers = @()
+    }
+    Write-ResultFile -Path $file -Status 'PASS' -Slug '' -Published $false -Message 'Všetci makléri sú už publikovaní a aktuálni.' -Mode 'BATCH' -Batch $batch -Phase 'PREFLIGHT'
+    $result = Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json
+    if ($result.status -ne 'PASS') { throw 'Empty ResultFile nemá status PASS.' }
+    if ([bool]$result.published) { throw 'Empty ResultFile nesmie mať published=true.' }
+    if ([int]$result.publishedCount -ne 0) { throw 'Empty ResultFile nemá publishedCount=0.' }
+    if (@($result.brokers).Count -ne 0) { throw 'Empty ResultFile nemá prázdne brokers pole.' }
+    Remove-Item -LiteralPath $file -Force
+    Write-Log 'PASS BatchEmptyCollectionSelfTest'
+    if (-not $Silent) { Write-Host 'PASS BatchEmptyCollectionSelfTest' }
 }
 
 try {
@@ -2206,6 +2362,11 @@ try {
         Write-Log 'PASS'
         exit 0
     }
+    if ($BatchEmptyCollectionSelfTest) {
+        Invoke-BatchEmptyCollectionSelfTest
+        Write-Log 'PASS'
+        exit 0
+    }
     if ($PublicPreview404SelfTest) {
         Invoke-PublicPreview404SelfTest
         Write-Log 'PASS'
@@ -2213,16 +2374,25 @@ try {
     }
     if ($BatchFolder) {
         if (-not $Publish) { throw "-Publish je povinný pre hromadné publikovanie v automatickom režime." }
-        $published = Invoke-IsolatedBatchPublish -Folder $BatchFolder -SkipInvalid ([bool]$SkipInvalid)
+        $published = Invoke-IsolatedBatchPublish -Folder $BatchFolder -SkipInvalid ([bool]$SkipInvalid) -ExpectedBaseSha $ExpectedBatchBaseSha -ExpectedPlanHash $ExpectedBatchPlanHash
         if ($ResultFile) {
+            $publishedBrokers = @($published.brokers)
+            $publishedCount = if ($published.PSObject.Properties.Name -contains 'publishedCount') { [int]$published.publishedCount } else { $publishedBrokers.Count }
             $batch = [pscustomobject]@{
-                total = @($published.brokers).Count
-                new = @($published.brokers | Where-Object { $_.classification -eq 'NOT_PUBLISHED' }).Count
-                updated = @($published.brokers | Where-Object { $_.classification -eq 'PUBLISHED_OUTDATED' }).Count
-                skipped = 0
-                invalid = 0
-                published = @($published.brokers).Count
-                brokers = @($published.brokers | ForEach-Object {
+                total = if ($published.PSObject.Properties.Name -contains 'total') { [int]$published.total } else { $publishedBrokers.Count }
+                new = if ($published.PSObject.Properties.Name -contains 'new') { [int]$published.new } else { @($publishedBrokers | Where-Object { $_.classification -eq 'NOT_PUBLISHED' }).Count }
+                updated = if ($published.PSObject.Properties.Name -contains 'updated') { [int]$published.updated } else { @($publishedBrokers | Where-Object { $_.classification -eq 'PUBLISHED_OUTDATED' }).Count }
+                skipped = if ($published.PSObject.Properties.Name -contains 'skipped') { [int]$published.skipped } else { 0 }
+                invalid = if ($published.PSObject.Properties.Name -contains 'invalid') { [int]$published.invalid } else { 0 }
+                broken = if ($published.PSObject.Properties.Name -contains 'broken') { [int]$published.broken } else { 0 }
+                publishable = if ($published.PSObject.Properties.Name -contains 'publishable') { [int]$published.publishable } else { $publishedBrokers.Count }
+                published = $publishedCount
+                publishedCount = $publishedCount
+                baseSha = if ($published.PSObject.Properties.Name -contains 'baseSha') { [string]$published.baseSha } else { '' }
+                planHash = if ($published.PSObject.Properties.Name -contains 'planHash') { [string]$published.planHash } else { '' }
+                previousBaseSha = if ($published.PSObject.Properties.Name -contains 'previousBaseSha') { [string]$published.previousBaseSha } else { '' }
+                previousPlanHash = if ($published.PSObject.Properties.Name -contains 'previousPlanHash') { [string]$published.previousPlanHash } else { '' }
+                brokers = @($publishedBrokers | ForEach-Object {
                     [pscustomobject]@{
                         slug = [string]$_.slug
                         displayName = [string]$_.displayName
@@ -2234,12 +2404,12 @@ try {
             }
             Write-ResultFile `
                 -Path $ResultFile `
-                -Status 'PASS' `
+                -Status ([string]$published.status) `
                 -Slug '' `
-                -Published $true `
+                -Published ([bool]$published.published) `
                 -Message $published.message `
                 -Mode 'BATCH' `
-                -Phase 'VERIFY' `
+                -Phase ([string]$published.phase) `
                 -PublicUrl '' `
                 -PublishBranch ([string]$published.publishBranch) `
                 -PrNumber ([string]$published.prNumber) `
