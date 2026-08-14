@@ -60,8 +60,8 @@ export async function inspectBrokerFolder(folderArg) {
       email: overrides.email || parsed.email,
       website: overrides.website || parsed.website || company.website,
       whatsapp: overrides.whatsapp || parsed.whatsapp || (phoneE164 ? `https://wa.me/${phoneE164.replace("+", "")}` : ""),
-      photoPosition: hasManualPhotoPosition ? fallbackPhotoPosition : photoCrop.photoPosition,
-      photoPositionMode: hasManualPhotoPosition ? "manual" : photoCrop.photoPositionMode,
+      photoPosition: fallbackPhotoPosition,
+      photoPositionMode: hasManualPhotoPosition ? "manual" : (overrides.photoPositionMode || photoCrop.photoPositionMode),
       photoCrop,
       social: {
         facebook: overrides.social?.facebook ?? (parsed.facebook || company.facebook || null),
