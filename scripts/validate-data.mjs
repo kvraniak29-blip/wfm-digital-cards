@@ -39,6 +39,7 @@ export function validateBroker(broker, errors, options = {}) {
   if (broker.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(broker.email)) errors.push(`Neplatný e-mail: ${broker.email}`);
   if (broker.website && !/^https:\/\/.+/.test(broker.website)) errors.push(`Web musí byť HTTPS URL: ${broker.website}`);
   if (broker.whatsapp && broker.whatsapp !== `https://wa.me/${broker.phoneE164.replace("+", "")}`) errors.push(`WhatsApp URL nezodpovedá telefónu: ${broker.slug}`);
+  if (broker.photoPositionMode && !["manual", "auto", "needs_review"].includes(String(broker.photoPositionMode))) errors.push(`Neplatný photoPositionMode: ${broker.slug}`);
 }
 
 export async function validatePhotos(brokers) {

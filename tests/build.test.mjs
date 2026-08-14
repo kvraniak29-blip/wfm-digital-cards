@@ -11,6 +11,7 @@ import { loadBrokers, loadCompany, readJson, root, slugify } from "../scripts/li
 import { validateAll, validateBranding, validatePhotos } from "../scripts/validate-data.mjs";
 import { parseVCard } from "../scripts/vcard-parser.mjs";
 import { createBatchPlanHash, createBrokerFingerprint } from "../scripts/batch-brokers.mjs";
+import { analyzePhotoCrop, calculateFaceObjectPosition, calibrateBrokerPhotos } from "../scripts/photo-crop.mjs";
 
 const results = [];
 const realKristianSlug = "kristian-vraniak";
@@ -58,6 +59,10 @@ await test("Windows PowerShell generátor je uložený ako UTF-8 BOM", async () 
   assert.ok(text.includes("BatchAllowlistSelfTest"));
   assert.ok(text.includes("BatchResultFileSelfTest"));
   assert.ok(text.includes("BatchEmptyCollectionSelfTest"));
+  assert.ok(text.includes("PhotoCropSelfTest"));
+  assert.ok(text.includes("GuiAutoFaceCropSelfTest"));
+  assert.ok(text.includes("Automaticky vycentrovať tvár"));
+  assert.ok(text.includes("Skontrolovať zarovnanie fotografií"));
   assert.ok(text.includes("Vybrať priečinok s maklérmi"));
   assert.ok(text.includes("Skontrolovať všetkých"));
   assert.ok(text.includes("Vygenerovať a publikovať všetkých pripravených"));
@@ -192,6 +197,28 @@ await test("Windows PowerShell GUI self-test uloží photoPosition a reload ho z
   const html = await fs.readFile(path.join(root, "dist", photoCropTestSlug, "index.html"), "utf8");
   assert.ok(html.includes("object-position: 50% 38%;"));
   assert.ok(html.includes("class=\"photo\""));
+  await assertLatestGeneratorLogClean();
+});
+
+await test("Windows PowerShell auto face crop self-test nastaví auto alebo review režim", async () => {
+  if (process.platform !== "win32") return;
+  const folder = await makeFixtureFolder("Windows Auto Face Crop", "jpg", {
+    ...testBrokerOverrides({ slug: "wfm-test-auto-face", displayName: "WFM Test Auto Face" })
+  });
+  await fs.copyFile(await makeSyntheticFacePhoto("ps-gui-auto", { width: 420, height: 320, cx: 105, cy: 140 }), path.join(folder, "fotografia.jpg"));
+  const output = execFileSync("powershell.exe", [
+    "-NoProfile",
+    "-STA",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "tools/WFM-Card-Generator.ps1",
+    "-BrokerFolder",
+    folder,
+    "-GuiAutoFaceCropSelfTest",
+    "-Silent"
+  ], { cwd: root, encoding: "utf8" });
+  assert.ok(output.includes("PASS") || output.length === 0);
   await assertLatestGeneratorLogClean();
 });
 
@@ -487,6 +514,91 @@ await test("PowerShell batch preflight pokrýva stale SHA a zero publishable no-
   assert.ok(text.includes("BatchEmptyCollectionSelfTest"));
 });
 
+await test("PowerShell photo crop self-test používa lokálny Node helper", async () => {
+  if (process.platform !== "win32") return;
+  const output = execFileSync("powershell.exe", [
+    "-NoProfile",
+    "-ExecutionPolicy",
+    "Bypass",
+    "-File",
+    "tools/WFM-Card-Generator.ps1",
+    "-PhotoCropSelfTest",
+    "-Silent"
+  ], { cwd: root, encoding: "utf8" });
+  assert.ok(output.includes("PASS") || output.length === 0);
+  await assertLatestGeneratorLogClean();
+});
+
+await test("face crop geometria centruje tvár pri object-fit cover", async () => {
+  const cases = [
+    { name: "left", imageWidth: 1000, imageHeight: 700, faceX: 330, faceY: 180, faceWidth: 180, faceHeight: 230 },
+    { name: "right", imageWidth: 1000, imageHeight: 700, faceX: 560, faceY: 180, faceWidth: 180, faceHeight: 230 },
+    { name: "high", imageWidth: 800, imageHeight: 1200, faceX: 320, faceY: 240, faceWidth: 160, faceHeight: 210 },
+    { name: "low", imageWidth: 800, imageHeight: 1200, faceX: 320, faceY: 600, faceWidth: 160, faceHeight: 210 },
+    { name: "landscape", imageWidth: 1400, imageHeight: 800, faceX: 675, faceY: 230, faceWidth: 170, faceHeight: 220 },
+    { name: "portrait", imageWidth: 800, imageHeight: 1400, faceX: 330, faceY: 780, faceWidth: 150, faceHeight: 200 }
+  ];
+  for (const item of cases) {
+    const crop = calculateFaceObjectPosition({ ...item, containerAspectRatio: 1 });
+    assertValidPhotoPosition(crop.photoPosition, item.name);
+    const projected = projectFaceCenter(item, crop);
+    assert.ok(Math.abs(projected.x - 0.5) <= 0.05, `${item.name}: X mimo tolerancie ${projected.x}`);
+    assert.ok(Math.abs(projected.y - 0.45) <= 0.07, `${item.name}: Y mimo tolerancie ${projected.y}`);
+  }
+});
+
+await test("face crop pre štvorcovú fotku používa prirodzený target 50% 45%", async () => {
+  const crop = calculateFaceObjectPosition({ imageWidth: 1000, imageHeight: 1000, faceX: 410, faceY: 360, faceWidth: 180, faceHeight: 220, containerAspectRatio: 1 });
+  assert.equal(crop.photoPosition, "50% 45%");
+});
+
+await test("lokálna face detekcia rozpozná syntetické pozície a EXIF orientáciu", async () => {
+  const fixtures = [
+    { name: "center", width: 320, height: 320, cx: 160, cy: 140, expected: "AUTO" },
+    { name: "left", width: 420, height: 320, cx: 190, cy: 140, expected: "AUTO" },
+    { name: "right", width: 420, height: 320, cx: 230, cy: 140, expected: "AUTO" },
+    { name: "high", width: 320, height: 420, cx: 160, cy: 150, expected: "AUTO" },
+    { name: "low", width: 320, height: 420, cx: 160, cy: 220, expected: "AUTO" },
+    { name: "landscape", width: 520, height: 300, cx: 270, cy: 135, expected: "AUTO" },
+    { name: "portrait", width: 300, height: 520, cx: 150, cy: 255, expected: "AUTO" }
+  ];
+  for (const item of fixtures) {
+    const file = await makeSyntheticFacePhoto(item.name, item);
+    const result = await analyzePhotoCrop(file);
+    assert.equal(result.status, item.expected, item.name);
+    assertValidPhotoPosition(result.photoPosition, item.name);
+  }
+  const exif = await makeSyntheticFacePhoto("exif", { width: 320, height: 320, cx: 160, cy: 140, orientation: 6 });
+  const exifResult = await analyzePhotoCrop(exif);
+  assert.equal(exifResult.status, "AUTO");
+});
+
+await test("face detekcia vracia NEEDS_REVIEW pri žiadnej alebo nejednoznačnej tvári", async () => {
+  const noFace = path.join(workRoot, `face-none-${Date.now()}.jpg`);
+  await sharp({ create: { width: 320, height: 320, channels: 3, background: "#0b253d" } }).jpeg().toFile(noFace);
+  const noFaceResult = await analyzePhotoCrop(noFace);
+  assert.equal(noFaceResult.status, "NEEDS_REVIEW");
+  const multi = await makeSyntheticFacePhoto("multi", { width: 420, height: 260, faces: [{ cx: 130, cy: 120 }, { cx: 290, cy: 120 }] });
+  const multiResult = await analyzePhotoCrop(multi);
+  assert.equal(multiResult.status, "NEEDS_REVIEW");
+});
+
+await test("calibration scan je read-only a vytvorí current/suggested review", async () => {
+  const folder = await makeFixtureFolder("Photo Calibration", "jpg", {
+    ...testBrokerOverrides({ slug: "wfm-photo-calibration", displayName: "WFM Photo Calibration" })
+  });
+  const photo = path.join(folder, "fotografia.jpg");
+  await fs.copyFile(await makeSyntheticFacePhoto("calibration", { width: 420, height: 320, cx: 100, cy: 140 }), photo);
+  const brokerFile = path.join(folder, "broker.json");
+  const before = await fs.readFile(brokerFile, "utf8");
+  const reviewDir = path.join(workRoot, `photo-review-${Date.now()}`);
+  const result = await calibrateBrokerPhotos(path.dirname(folder), { reviewDir });
+  assert.equal(result.status, "PASS");
+  assert.ok(result.brokers.some((broker) => broker.slug === "wfm-photo-calibration"));
+  assert.equal(await fs.readFile(brokerFile, "utf8"), before);
+  await fs.access(path.join(reviewDir, "index.html"));
+});
+
 await test("batch fingerprint ignoruje phoneDisplay formatting", async () => {
   const { photo } = await makeFingerprintPhotos("phone-display");
   const source = await fingerprintForBroker({ phoneDisplay: "+421904882685" }, photo);
@@ -756,6 +868,38 @@ async function makeFixtureFolder(name, imageType, overrides = {}) {
   return folder;
 }
 
+async function makeSyntheticFacePhoto(name, options = {}) {
+  const width = options.width || 320;
+  const height = options.height || 320;
+  const faces = options.faces || [{ cx: options.cx ?? width / 2, cy: options.cy ?? height * 0.42 }];
+  const ellipses = faces.map((face) => {
+    const rx = face.rx || 42;
+    const ry = face.ry || 58;
+    return `<ellipse cx="${face.cx}" cy="${face.cy}" rx="${rx}" ry="${ry}" fill="#d99a75"/>`;
+  }).join("");
+  const svg = Buffer.from(`<svg width="${width}" height="${height}" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#0b253d"/>${ellipses}</svg>`);
+  const file = path.join(workRoot, `synthetic-face-${name}-${Date.now()}-${Math.random().toString(16).slice(2)}.jpg`);
+  let image = sharp(svg).jpeg({ quality: 92 });
+  if (options.orientation) image = image.withMetadata({ orientation: options.orientation });
+  await image.toFile(file);
+  return file;
+}
+
+function projectFaceCenter(input, crop) {
+  const aspect = input.containerAspectRatio || 1;
+  const containerWidth = aspect >= 1 ? aspect : 1;
+  const containerHeight = aspect >= 1 ? 1 : 1 / aspect;
+  const scale = Math.max(containerWidth / input.imageWidth, containerHeight / input.imageHeight);
+  const renderedWidth = input.imageWidth * scale;
+  const renderedHeight = input.imageHeight * scale;
+  const offsetX = (containerWidth - renderedWidth) * (crop.x / 100);
+  const offsetY = (containerHeight - renderedHeight) * (crop.y / 100);
+  return {
+    x: ((input.faceX + input.faceWidth / 2) * scale + offsetX) / containerWidth,
+    y: ((input.faceY + input.faceHeight / 2) * scale + offsetY) / containerHeight
+  };
+}
+
 async function makeFingerprintPhotos(name) {
   const folder = path.join(workRoot, `fingerprint-${name}-${Date.now()}`);
   await fs.mkdir(folder, { recursive: true });
@@ -960,7 +1104,7 @@ async function assertActiveBrokerPhotoPositionsMatchHtml() {
 }
 
 function assertValidPhotoPosition(position, slug) {
-  const match = String(position).match(/^(\d{1,3})%\s+(\d{1,3})%$/);
+  const match = String(position).match(/^(\d{1,3}(?:\.\d)?)%\s+(\d{1,3}(?:\.\d)?)%$/);
   assert.ok(match, `${slug}: neplatný formát photoPosition: ${position}`);
   const x = Number(match[1]);
   const y = Number(match[2]);

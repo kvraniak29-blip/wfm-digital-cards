@@ -5,6 +5,7 @@ import { execFileSync } from "node:child_process";
 import { pathToFileURL } from "node:url";
 import { brokerUrl, deploymentFromEnv, loadCompany, loadDeployment, normalizePhoto, parseArgs, root, sha256File, writeText } from "./lib.mjs";
 import { inspectBrokerFolder } from "./inspect-broker-folder.mjs";
+import { analyzePhotoCrop } from "./photo-crop.mjs";
 import { validateBroker } from "./validate-data.mjs";
 
 const args = parseArgs(process.argv.slice(2));
@@ -83,6 +84,7 @@ export async function scanBatch(parentFolder) {
         action,
         detail,
         fingerprint: prepared.fingerprint,
+        photoCrop: await cropSummary(prepared),
         publicUrl: publicUrl(prepared.broker.slug)
       };
       brokers.push(item);
@@ -150,10 +152,27 @@ async function canonicalBroker(input, options = {}) {
     whatsapp: normalizeUrl(phoneE164 ? `https://wa.me/${phoneE164.replace("+", "")}` : input.whatsapp),
     photo: `assets/brokers/${trim(input.slug)}/photo.jpg`,
     photoPosition: trim(input.photoPosition || "50% 50%"),
+    photoPositionMode: normalizePhotoPositionMode(input.photoPositionMode, input.photoPosition),
     social: {
       facebook: normalizeUrl(social.facebook || company.facebook || null),
       instagram: normalizeUrl(social.instagram || company.instagram || null)
     }
+  };
+}
+
+async function cropSummary(prepared) {
+  const current = prepared.broker.photoPosition || "50% 50%";
+  const mode = normalizePhotoPositionMode(prepared.broker.photoPositionMode, prepared.broker.photoPosition);
+  if (mode === "manual") {
+    return { status: "MANUAL", currentPosition: current, suggestedPosition: current, confidence: null, recommendation: "MANUAL_KEEP" };
+  }
+  const analysis = await analyzePhotoCrop(prepared.sourcePhoto, { fallback: current });
+  return {
+    status: analysis.status,
+    currentPosition: current,
+    suggestedPosition: analysis.photoPosition,
+    confidence: analysis.confidence,
+    recommendation: analysis.status === "AUTO" && analysis.photoPosition !== current ? "AUTO_CHANGE" : analysis.status === "AUTO" ? "KEEP" : "NEEDS_REVIEW"
   };
 }
 
@@ -348,6 +367,12 @@ function currentCommit() {
   } catch {
     return "";
   }
+}
+
+function normalizePhotoPositionMode(value, photoPosition) {
+  const mode = String(value || "").trim().toLowerCase();
+  if (["manual", "auto", "needs_review"].includes(mode)) return mode;
+  return photoPosition ? "manual" : "auto";
 }
 
 function publicUrl(slug) {

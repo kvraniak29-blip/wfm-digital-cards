@@ -2,6 +2,7 @@ node_modules/
 work/
 outputs/
 logs/
+face-debug/
 .netlify/
 dist/
 /Makléri/

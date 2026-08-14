@@ -10,6 +10,8 @@ param(
     [switch]$GuiLoadSelfTest,
     [switch]$GuiGenerateSelfTest,
     [switch]$GuiPhotoPositionSelfTest,
+    [switch]$GuiAutoFaceCropSelfTest,
+    [switch]$PhotoCropSelfTest,
     [switch]$PublishPlanSelfTest,
     [switch]$PublishWorktreeIsolationSelfTest,
     [switch]$BatchDiscoverySelfTest,
@@ -252,6 +254,17 @@ function Get-CompanyConfig {
     return (Get-Content -LiteralPath $file -Raw -Encoding UTF8 | ConvertFrom-Json)
 }
 
+function Get-OptionalPropertyValue {
+    param(
+        [Parameter(Mandatory)]$Object,
+        [Parameter(Mandatory)][string]$Name,
+        $Default = $null
+    )
+    if ($null -eq $Object) { return $Default }
+    if ($Object.PSObject.Properties.Name -contains $Name) { return $Object.$Name }
+    return $Default
+}
+
 function Get-BrokerInfo {
     param([Parameter(Mandatory)][string]$Folder)
     $node = Get-NodeExe
@@ -267,8 +280,31 @@ function Get-BrokerInfo {
     if (-not $info.broker.social.facebook) { $info.broker.social.facebook = $company.facebook }
     if (-not $info.broker.social.instagram) { $info.broker.social.instagram = $company.instagram }
     if (-not $info.broker.photoPosition) { $info.broker.photoPosition = '50% 50%' }
+    if (-not (Get-OptionalPropertyValue -Object $info.broker -Name 'photoPositionMode' -Default $null)) {
+        $info.broker | Add-Member -NotePropertyName 'photoPositionMode' -NotePropertyValue 'manual' -Force
+    }
 
     return $info
+}
+
+function Get-PhotoCropAnalysis {
+    param(
+        [Parameter(Mandatory)][string]$PhotoPath,
+        [string]$Fallback = '50% 50%'
+    )
+    $node = Get-NodeExe
+    $json = Invoke-ProjectCommand $node @('scripts/photo-crop.mjs', 'detect', '--photo', $PhotoPath)
+    $result = $json | ConvertFrom-Json
+    if (-not $result.photoPosition) { $result.photoPosition = $Fallback }
+    return $result
+}
+
+function Get-PhotoCalibrationScan {
+    param([Parameter(Mandatory)][string]$Folder)
+    $node = Get-NodeExe
+    $reviewDir = Join-Path $ProjectRoot 'outputs\photo-review'
+    $json = Invoke-ProjectCommand $node @('scripts/photo-crop.mjs', 'calibrate', '--folder', $Folder, '--review', $reviewDir)
+    return ($json | ConvertFrom-Json)
 }
 
 function Remove-OldLogs {
@@ -303,6 +339,7 @@ function Write-BrokerOverride {
         website = $Broker.website
         whatsapp = $Broker.whatsapp
         photoPosition = $Broker.photoPosition
+        photoPositionMode = if ((Get-OptionalPropertyValue -Object $Broker -Name 'photoPositionMode' -Default $null)) { $Broker.photoPositionMode } else { 'manual' }
         social = [ordered]@{
             facebook = $Broker.facebook
             instagram = $Broker.instagram
@@ -339,6 +376,7 @@ function Write-SourceBrokerJson {
         website = $Broker.website
         whatsapp = $Broker.whatsapp
         photoPosition = $Broker.photoPosition
+        photoPositionMode = if ((Get-OptionalPropertyValue -Object $Broker -Name 'photoPositionMode' -Default $null)) { $Broker.photoPositionMode } else { 'manual' }
         social = [ordered]@{
             facebook = $Broker.facebook
             instagram = $Broker.instagram
@@ -390,6 +428,10 @@ function Test-FieldValues {
     if ($Broker.slug -and $Broker.slug -notmatch '^[a-z0-9]+(?:-[a-z0-9]+)*$') { [void]$errors.Add('URL identifikátor smie obsahovať malé písmená bez diakritiky, čísla a pomlčky.') }
     if ($Broker.photoPosition -and $Broker.photoPosition -notmatch '^(left|right|center|top|bottom|[0-9]{1,3}%)(\s+(left|right|center|top|bottom|[0-9]{1,3}%))?$') {
         [void]$errors.Add('Pozícia fotografie musí byť napríklad 50% 50%, center alebo top center.')
+    }
+    $photoMode = Get-OptionalPropertyValue -Object $Broker -Name 'photoPositionMode' -Default ''
+    if ($photoMode -and $photoMode -notin @('manual','auto','needs_review')) {
+        [void]$errors.Add('Režim pozície fotografie musí byť manual, auto alebo needs_review.')
     }
 
     return $errors.ToArray()
@@ -1146,7 +1188,7 @@ function Start-Gui {
     $reload.Left = 14; $reload.Top = 62; $reload.Width = 170
     $folderGroup.Controls.Add($reload)
 
-    $batchGroup = Add-Group $left 'Hromadné spracovanie' 285
+    $batchGroup = Add-Group $left 'Hromadné spracovanie' 335
     $batchPath = New-Object System.Windows.Forms.TextBox
     $batchPath.Anchor = 'Left,Top,Right'
     $batchPath.Left = 14; $batchPath.Top = 28; $batchPath.Width = 330
@@ -1170,22 +1212,27 @@ function Start-Gui {
     $batchSkipInvalid.Left = 14; $batchSkipInvalid.Top = 96; $batchSkipInvalid.Width = 300
     $batchSkipInvalid.Checked = $false
     $batchGroup.Controls.Add($batchSkipInvalid)
+    $batchCalibrate = New-Object System.Windows.Forms.Button
+    $batchCalibrate.Text = 'Skontrolovať zarovnanie fotografií'
+    $batchCalibrate.Left = 14; $batchCalibrate.Top = 126; $batchCalibrate.Width = 250
+    $toolTip.SetToolTip($batchCalibrate, 'Read-only kalibrácia: vypočíta CURRENT/SUGGESTED bez zápisu do broker.json.')
+    $batchGroup.Controls.Add($batchCalibrate)
     $batchPreview = New-Object System.Windows.Forms.Button
     $batchPreview.Text = 'Otvoriť hromadný lokálny náhľad'
-    $batchPreview.Left = 330; $batchPreview.Top = 94; $batchPreview.Width = 210
+    $batchPreview.Left = 275; $batchPreview.Top = 126; $batchPreview.Width = 265
     $batchGroup.Controls.Add($batchPreview)
     $batchGrid = New-Object System.Windows.Forms.DataGridView
-    $batchGrid.Left = 14; $batchGrid.Top = 126; $batchGrid.Width = 525; $batchGrid.Height = 108
+    $batchGrid.Left = 14; $batchGrid.Top = 160; $batchGrid.Width = 525; $batchGrid.Height = 112
     $batchGrid.Anchor = 'Left,Top,Right'
     $batchGrid.ReadOnly = $true
     $batchGrid.AllowUserToAddRows = $false
     $batchGrid.AllowUserToDeleteRows = $false
     $batchGrid.RowHeadersVisible = $false
     $batchGrid.SelectionMode = 'FullRowSelect'
-    foreach ($name in @('Meno','Slug','Stav','Akcia','Detail')) { [void]$batchGrid.Columns.Add($name, $name) }
+    foreach ($name in @('Meno','Slug','Stav','Akcia','Detail','Current','Suggested','Mode','Confidence')) { [void]$batchGrid.Columns.Add($name, $name) }
     $batchGroup.Controls.Add($batchGrid)
     $batchSummary = New-Object System.Windows.Forms.Label
-    $batchSummary.Left = 14; $batchSummary.Top = 240; $batchSummary.Width = 525; $batchSummary.Height = 36
+    $batchSummary.Left = 14; $batchSummary.Top = 278; $batchSummary.Width = 525; $batchSummary.Height = 44
     $batchSummary.Text = 'Batch: vyberte nadradený priečinok.'
     $batchGroup.Controls.Add($batchSummary)
 
@@ -1208,8 +1255,18 @@ function Start-Gui {
     $toolTip.SetToolTip($photoPreview, 'Živý kruhový náhľad výrezu použitého na webovej vizitke.')
     $photoGroup.Controls.Add($photoPreview)
     $photoInfo = New-Object System.Windows.Forms.Label
-    $photoInfo.Left = 385; $photoInfo.Top = 30; $photoInfo.Width = 180; $photoInfo.Height = 220
+    $photoInfo.Left = 385; $photoInfo.Top = 30; $photoInfo.Width = 180; $photoInfo.Height = 150
     $photoGroup.Controls.Add($photoInfo)
+    $autoCenter = New-Object System.Windows.Forms.Button
+    $autoCenter.Text = 'Automaticky vycentrovať tvár'
+    $autoCenter.Left = 385; $autoCenter.Top = 188; $autoCenter.Width = 180
+    $toolTip.SetToolTip($autoCenter, 'Lokálne rozpozná tvár a nastaví photoPosition. Pri manuálnom režime sa najprv opýta.')
+    $photoGroup.Controls.Add($autoCenter)
+    $resetAuto = New-Object System.Windows.Forms.Button
+    $resetAuto.Text = 'Prepočítať automaticky'
+    $resetAuto.Left = 385; $resetAuto.Top = 224; $resetAuto.Width = 180
+    $toolTip.SetToolTip($resetAuto, 'Vedome prepíše aktuálny výrez novým automatickým návrhom.')
+    $photoGroup.Controls.Add($resetAuto)
 
     $urlGroup = Add-Group $left 'URL a výstup' 170
     $slugLabel = New-Object System.Windows.Forms.Label
@@ -1273,10 +1330,11 @@ function Start-Gui {
         $fields[$meta[0]] = $box
     }
 
-    $settingsGroup = Add-Group $right 'Nastavenie fotografie' 220
+    $settingsGroup = Add-Group $right 'Nastavenie fotografie' 285
     foreach ($meta in @(
         @('slug', 'URL identifikátor *', 'Časť adresy bez diakritiky, napríklad jakub-svec.'),
-        @('photoPosition', 'Pozícia fotografie *', 'CSS pozícia výrezu, napríklad 50% 50%.')
+        @('photoPosition', 'Pozícia fotografie *', 'CSS pozícia výrezu, napríklad 50% 50%.'),
+        @('photoPositionMode', 'Režim výrezu', 'manual má prednosť pred auto; needs_review znamená ručnú kontrolu.')
     )) {
         $label = New-Object System.Windows.Forms.Label
         $label.Text = $meta[1]
@@ -1291,19 +1349,19 @@ function Start-Gui {
 
     $photoXLabel = New-Object System.Windows.Forms.Label
     $photoXLabel.Text = 'Horizontálne: 50%'
-    $photoXLabel.Left = 14; $photoXLabel.Top = 100; $photoXLabel.Width = 165
+    $photoXLabel.Left = 14; $photoXLabel.Top = 134; $photoXLabel.Width = 165
     $settingsGroup.Controls.Add($photoXLabel)
     $photoXTrack = New-Object System.Windows.Forms.TrackBar
-    $photoXTrack.Left = 185; $photoXTrack.Top = 92; $photoXTrack.Width = 485; $photoXTrack.Minimum = 0; $photoXTrack.Maximum = 100; $photoXTrack.TickFrequency = 10; $photoXTrack.Value = 50
+    $photoXTrack.Left = 185; $photoXTrack.Top = 126; $photoXTrack.Width = 485; $photoXTrack.Minimum = 0; $photoXTrack.Maximum = 100; $photoXTrack.TickFrequency = 10; $photoXTrack.Value = 50
     $toolTip.SetToolTip($photoXTrack, 'Posun výrezu fotografie doľava alebo doprava.')
     $settingsGroup.Controls.Add($photoXTrack)
 
     $photoYLabel = New-Object System.Windows.Forms.Label
     $photoYLabel.Text = 'Vertikálne: 50%'
-    $photoYLabel.Left = 14; $photoYLabel.Top = 155; $photoYLabel.Width = 165
+    $photoYLabel.Left = 14; $photoYLabel.Top = 189; $photoYLabel.Width = 165
     $settingsGroup.Controls.Add($photoYLabel)
     $photoYTrack = New-Object System.Windows.Forms.TrackBar
-    $photoYTrack.Left = 185; $photoYTrack.Top = 147; $photoYTrack.Width = 485; $photoYTrack.Minimum = 0; $photoYTrack.Maximum = 100; $photoYTrack.TickFrequency = 10; $photoYTrack.Value = 50
+    $photoYTrack.Left = 185; $photoYTrack.Top = 181; $photoYTrack.Width = 485; $photoYTrack.Minimum = 0; $photoYTrack.Maximum = 100; $photoYTrack.TickFrequency = 10; $photoYTrack.Value = 50
     $toolTip.SetToolTip($photoYTrack, 'Posun výrezu fotografie hore alebo dole.')
     $settingsGroup.Controls.Add($photoYTrack)
 
@@ -1356,7 +1414,42 @@ function Start-Gui {
 
     function Update-PhotoPositionFromSliders {
         $fields['photoPosition'].Text = "$($photoXTrack.Value)% $($photoYTrack.Value)%"
+        if ($fields.Contains('photoPositionMode')) { $fields['photoPositionMode'].Text = 'manual' }
         Set-PhotoPositionControls $fields['photoPosition'].Text
+    }
+
+    function Update-PhotoInfoText {
+        if (-not $script:LastBrokerInfo -or -not $picture.Image) { return }
+        $mode = if ($fields.Contains('photoPositionMode')) { [string]$fields['photoPositionMode'].Text } else { 'manual' }
+        $photoInfo.Text = "Súbor: $([System.IO.Path]::GetFileName($script:LastBrokerInfo.photo))`nRozmery: $($picture.Image.Width)x$($picture.Image.Height)`nVýrez: $($fields['photoPosition'].Text)`nRežim: $mode`nKruhový náhľad používa rovnaké centrovanie ako web."
+    }
+
+    function Apply-AutoPhotoCrop {
+        param([bool]$Force)
+        if (-not $script:LastBrokerInfo) { return }
+        if (-not $Force -and $fields.Contains('photoPositionMode') -and $fields['photoPositionMode'].Text -eq 'manual') {
+            $answer = [System.Windows.Forms.MessageBox]::Show('Tento výrez bol manuálne upravený. Prepočítať ho automaticky?', 'Automatické centrovanie tváre', 'YesNo', 'Warning')
+            if ($answer -ne 'Yes') { return }
+        }
+        $status.Text = 'Automaticky centrovam tvár...'
+        try {
+            $analysis = Get-PhotoCropAnalysis -PhotoPath $script:LastBrokerInfo.photo -Fallback $fields['photoPosition'].Text
+            $fields['photoPosition'].Text = [string]$analysis.photoPosition
+            $mode = if ($analysis.status -eq 'AUTO') { 'auto' } else { 'needs_review' }
+            if ($fields.Contains('photoPositionMode')) { $fields['photoPositionMode'].Text = $mode }
+            Set-PhotoPositionControls $fields['photoPosition'].Text
+            Update-PhotoInfoText
+            if ($analysis.status -eq 'AUTO') {
+                $confidence = [Math]::Round(([double]$analysis.confidence) * 100)
+                $status.Text = "PASS Automatická detekcia: PASS. Tvár nájdená. Confidence: $confidence %."
+            } else {
+                $status.Text = "PASS Automatická detekcia: NEEDS REVIEW. Tvár sa nepodarilo automaticky rozpoznať. Skontrolujte výrez manuálne."
+            }
+        } catch {
+            $status.Text = "FAIL $($_.Exception.Message)"
+            Write-Log $status.Text
+        }
+        Update-Validation
     }
 
     function Paint-CircularPhotoPreview {
@@ -1397,7 +1490,7 @@ function Start-Gui {
 
     function Set-UiBusy {
         param([bool]$Busy)
-        foreach ($control in @($choose, $reload, $generateLocal, $generatePublish, $localPreview, $publicPreview, $batchChoose, $batchScan, $batchPublish, $batchPreview, $batchSkipInvalid)) { $control.Enabled = (-not $Busy) }
+        foreach ($control in @($choose, $reload, $generateLocal, $generatePublish, $localPreview, $publicPreview, $batchChoose, $batchScan, $batchPublish, $batchPreview, $batchCalibrate, $batchSkipInvalid, $autoCenter, $resetAuto)) { $control.Enabled = (-not $Busy) }
         if (-not $script:LastBrokerInfo) {
             $generateLocal.Enabled = $false; $generatePublish.Enabled = $false; $localPreview.Enabled = $false; $publicPreview.Enabled = $false
         }
@@ -1434,7 +1527,10 @@ function Start-Gui {
             return
         }
         foreach ($item in @($Scan.brokers)) {
-            [void]$batchGrid.Rows.Add([string]$item.displayName, [string]$item.slug, [string]$item.classification, [string]$item.action, [string]$item.detail)
+            $crop = $item.photoCrop
+            $confidence = ''
+            if ($crop -and $null -ne $crop.confidence) { $confidence = "$([Math]::Round(([double]$crop.confidence) * 100))%" }
+            [void]$batchGrid.Rows.Add([string]$item.displayName, [string]$item.slug, [string]$item.classification, [string]$item.action, [string]$item.detail, [string]$crop.currentPosition, [string]$crop.suggestedPosition, [string]$crop.recommendation, $confidence)
         }
         $publishable = [int]$Scan.publishable
         $batchSummary.Text = "Nájdených: $($Scan.total) | Už aktuálnych: $($Scan.upToDate) | Nových: $($Scan.new) | Aktualizovaných: $($Scan.updated) | Chybných: $($Scan.invalid) | Na publikovanie: $publishable"
@@ -1501,6 +1597,7 @@ function Start-Gui {
             $fields['instagram'].Text = [string]$info.broker.social.instagram
             $fields['slug'].Text = [string]$info.broker.slug
             $fields['photoPosition'].Text = [string]$info.broker.photoPosition
+            if ($fields.Contains('photoPositionMode')) { $fields['photoPositionMode'].Text = [string]$info.broker.photoPositionMode }
             Set-PhotoPositionControls $fields['photoPosition'].Text
 
             $image = Get-ImageCopy $info.photo
@@ -1511,7 +1608,7 @@ function Start-Gui {
             $picture.Image = $image
             $photoPreview.Invalidate()
             $stateLabel.Text = "PASS Vstup načítaný.`nVCF: $([System.IO.Path]::GetFileName($info.vcf))`nFotografia: $([System.IO.Path]::GetFileName($info.photo))"
-            $photoInfo.Text = "Súbor: $([System.IO.Path]::GetFileName($info.photo))`nRozmery: $($image.Width)x$($image.Height)`nVýrez: $($fields['photoPosition'].Text)`nKruhový náhľad používa rovnaké centrovanie ako web."
+            Update-PhotoInfoText
             $slugLabel.Text = "Slug: $($info.broker.slug)"
             $publicUrlLabel.Text = "Verejná URL: https://kvraniak29-blip.github.io/wfm-digital-cards/$($info.broker.slug)/"
             $status.Text = 'PASS Načítané. Skontrolujte údaje alebo generujte.'
@@ -1807,7 +1904,37 @@ function Start-Gui {
 
     $generateLocal.Add_Click({ Start-GenerateWorker $false })
     $generatePublish.Add_Click({ Start-GenerateWorker $true })
+    $autoCenter.Add_Click({ Apply-AutoPhotoCrop $false })
+    $resetAuto.Add_Click({ Apply-AutoPhotoCrop $true })
     $batchPublish.Add_Click({ Start-BatchPublishWorker })
+    $batchCalibrate.Add_Click({
+        if (-not $batchPath.Text -or -not (Test-Path -LiteralPath $batchPath.Text -PathType Container)) {
+            $status.Text = 'FAIL Vyberte existujúci nadradený priečinok s maklérmi.'
+            return
+        }
+        try {
+            $status.Text = 'Kontrolujem zarovnanie fotografií...'
+            Set-UiBusy $true
+            $calibration = Get-PhotoCalibrationScan $batchPath.Text
+            $batchGrid.Rows.Clear()
+            foreach ($item in @($calibration.brokers)) {
+                $confidence = ''
+                if ($null -ne $item.confidence) { $confidence = "$([Math]::Round(([double]$item.confidence) * 100))%" }
+                [void]$batchGrid.Rows.Add([string]$item.displayName, [string]$item.slug, [string]$item.status, [string]$item.recommendation, [string]$item.detail, [string]$item.currentPosition, [string]$item.suggestedPosition, [string]$item.mode, $confidence)
+            }
+            $batchSummary.Text = "Kalibrácia: $($calibration.total) | KEEP: $($calibration.keep) | AUTO_CHANGE: $($calibration.autoChange) | MANUAL_KEEP: $($calibration.manualKeep) | NEEDS_REVIEW: $($calibration.needsReview)"
+            if ($calibration.reviewFile -and (Test-Path -LiteralPath $calibration.reviewFile -PathType Leaf)) {
+                $status.Text = "PASS Kalibrácia fotografií dokončená. Review: $($calibration.reviewFile)"
+            } else {
+                $status.Text = 'PASS Kalibrácia fotografií dokončená.'
+            }
+        } catch {
+            $status.Text = "FAIL $($_.Exception.Message)"
+            Write-Log $status.Text
+        } finally {
+            Set-UiBusy $false
+        }
+    })
     $batchPreview.Add_Click({
         try {
             $url = Start-LocalPreview ''
@@ -1947,6 +2074,26 @@ function Start-Gui {
         if ($photoYTrack.Value -ne 38) { throw "GUI photo-position self-test: reload slider Y vrátil $($photoYTrack.Value)" }
         Write-Log "PASS GuiPhotoPositionSelfTest slug=$($fields['slug'].Text) photoPosition=$($fields['photoPosition'].Text)"
         if (-not $Silent) { Write-Host "PASS GuiPhotoPositionSelfTest slug=$($fields['slug'].Text) photoPosition=$($fields['photoPosition'].Text)" }
+        if ($picture.Image) {
+            $picture.Image.Dispose()
+            $picture.Image = $null
+        }
+        $form.Dispose()
+        return
+    }
+
+    if ($GuiAutoFaceCropSelfTest) {
+        if (-not $BrokerFolder) { throw "-BrokerFolder je povinný pre -GuiAutoFaceCropSelfTest." }
+        $form.Show()
+        [System.Windows.Forms.Application]::DoEvents()
+        Load-BrokerIntoForm $BrokerFolder
+        if (-not $picture.Image) { throw 'GUI auto face crop self-test: fotografia nie je načítaná.' }
+        Apply-AutoPhotoCrop $true
+        [System.Windows.Forms.Application]::DoEvents()
+        if ($fields['photoPosition'].Text -notmatch '^[0-9]{1,3}(\.[0-9])?% [0-9]{1,3}(\.[0-9])?%$') { throw "GUI auto face crop self-test: neplatný photoPosition $($fields['photoPosition'].Text)" }
+        if ($fields['photoPositionMode'].Text -notin @('auto','needs_review')) { throw "GUI auto face crop self-test: neočakávaný režim $($fields['photoPositionMode'].Text)" }
+        Write-Log "PASS GuiAutoFaceCropSelfTest slug=$($fields['slug'].Text) photoPosition=$($fields['photoPosition'].Text) mode=$($fields['photoPositionMode'].Text)"
+        if (-not $Silent) { Write-Host "PASS GuiAutoFaceCropSelfTest slug=$($fields['slug'].Text) photoPosition=$($fields['photoPosition'].Text) mode=$($fields['photoPositionMode'].Text)" }
         if ($picture.Image) {
             $picture.Image.Dispose()
             $picture.Image = $null
@@ -2308,6 +2455,23 @@ function Invoke-BatchEmptyCollectionSelfTest {
     if (-not $Silent) { Write-Host 'PASS BatchEmptyCollectionSelfTest' }
 }
 
+function Invoke-PhotoCropSelfTest {
+    $base = Join-Path $ProjectRoot ("work\tests\photo-crop-ps-{0}" -f (Get-Date -Format 'yyyyMMddHHmmssfff'))
+    New-Item -ItemType Directory -Path $base -Force | Out-Null
+    try {
+        $photo = Join-Path $base 'face.svg'
+        $svg = '<svg width="320" height="320" xmlns="http://www.w3.org/2000/svg"><rect width="100%" height="100%" fill="#0b253d"/><ellipse cx="160" cy="138" rx="44" ry="58" fill="#d99a75"/></svg>'
+        [System.IO.File]::WriteAllText($photo, $svg, [System.Text.UTF8Encoding]::new($false))
+        $analysis = Get-PhotoCropAnalysis -PhotoPath $photo
+        if ($analysis.status -ne 'AUTO') { throw "PhotoCropSelfTest očakával AUTO, aktuálne $($analysis.status)." }
+        if ([string]$analysis.photoPosition -notmatch '^[0-9]{1,3}(\.[0-9])?% [0-9]{1,3}(\.[0-9])?%$') { throw "PhotoCropSelfTest vrátil neplatnú pozíciu: $($analysis.photoPosition)" }
+        Write-Log "PASS PhotoCropSelfTest photoPosition=$($analysis.photoPosition)"
+        if (-not $Silent) { Write-Host "PASS PhotoCropSelfTest photoPosition=$($analysis.photoPosition)" }
+    } finally {
+        if (Test-Path -LiteralPath $base) { Remove-Item -LiteralPath $base -Recurse -Force }
+    }
+}
+
 try {
     Write-Log "START ProjectRoot=$ProjectRoot PowerShell=$($PSVersionTable.PSVersion)"
     Remove-OldLogs
@@ -2334,6 +2498,16 @@ try {
     }
     if ($GuiPhotoPositionSelfTest) {
         Start-Gui
+        Write-Log 'PASS'
+        exit 0
+    }
+    if ($GuiAutoFaceCropSelfTest) {
+        Start-Gui
+        Write-Log 'PASS'
+        exit 0
+    }
+    if ($PhotoCropSelfTest) {
+        Invoke-PhotoCropSelfTest
         Write-Log 'PASS'
         exit 0
     }

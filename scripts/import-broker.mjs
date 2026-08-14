@@ -15,6 +15,7 @@ import {
   writeText
 } from "./lib.mjs";
 import { parseVCard } from "./vcard-parser.mjs";
+import { analyzePhotoCrop } from "./photo-crop.mjs";
 import { validateBroker } from "./validate-data.mjs";
 
 const ignoredRootDirs = new Set([".git", ".github", "node_modules", "dist", "assets", "config", "data", "src", "scripts", "tests", "tools", "logs", "outputs", "_archive"]);
@@ -58,6 +59,11 @@ export async function importBroker(folderArg, options = {}) {
   if (existing && !options.allowUpdate) {
     throw new Error(`Slug už existuje: ${slug}. Ide o aktualizáciu existujúceho makléra; potvrďte aktualizáciu v aplikácii alebo použite --yes-update.`);
   }
+  const hasManualPhotoPosition = Boolean(overrides.photoPosition) || String(overrides.photoPositionMode || "").toLowerCase() === "manual";
+  const fallbackPhotoPosition = overrides.photoPosition || "50% 50%";
+  const photoCrop = hasManualPhotoPosition
+    ? { status: "MANUAL", photoPosition: fallbackPhotoPosition, photoPositionMode: "manual" }
+    : await analyzePhotoCrop(photoFile, { fallback: fallbackPhotoPosition });
 
   const broker = {
     active: overrides.active ?? true,
@@ -73,7 +79,8 @@ export async function importBroker(folderArg, options = {}) {
     website: overrides.website || parsed.website || company.website,
     whatsapp: overrides.whatsapp || parsed.whatsapp || `https://wa.me/${(overrides.phoneE164 || parsed.phoneE164).replace("+", "")}`,
     photo: `assets/brokers/${slug}/photo.jpg`,
-    photoPosition: overrides.photoPosition || "50% 50%",
+    photoPosition: hasManualPhotoPosition ? fallbackPhotoPosition : photoCrop.photoPosition,
+    photoPositionMode: hasManualPhotoPosition ? "manual" : photoCrop.photoPositionMode,
     social: {
       facebook: overrides.social?.facebook ?? (parsed.facebook || null),
       instagram: overrides.social?.instagram ?? (parsed.instagram || null)
