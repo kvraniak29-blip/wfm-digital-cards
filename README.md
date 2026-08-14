@@ -332,6 +332,16 @@ node scripts/photo-crop.mjs calibrate --folder "C:\cesta\Makléri" --review outp
 
 Výstup obsahuje `CURRENT` a `SUGGESTED` pre každého makléra a lokálny vizuálny report `outputs/photo-review/index.html`. Tento krok nemení `broker.json`; hodnoty sa zapisujú až po manuálnom schválení v samostatnej dátovej etape.
 
+Interaktívny review editor sa spúšťa lokálne cez server viazaný iba na `127.0.0.1`:
+
+```powershell
+node scripts/photo-review-server.mjs --folder "C:\cesta\Makléri" --port 4174
+```
+
+Editor ukladá iba pracovné rozhodnutia do `outputs/photo-review/review-state.json`. Po schválení všetkých kariet vytvorí `outputs/photo-review/approved-calibration.json`; stále nemení `data/brokers/`, `data/status/` ani `assets/brokers/`. Súbor obsahuje `KEEP`, `APPLY_SUGGESTED` alebo `MANUAL_ADJUST` a výslednú `photoPosition`, ktorú možno aplikovať až v samostatnej dátovej etape.
+
+Tlačidlo `Skontrolovať zarovnanie fotografií` vo Windows GUI najprv vytvorí kalibračný scan, potom spustí tento lokálny editor a otvorí URL typu `http://127.0.0.1:4174/photo-review/`. Pri opakovanom spustení ukončí iba vlastný predchádzajúci review server proces.
+
 ## VCF
 
 VCF sa generuje automaticky vo formáte vCard 3.0 s CRLF koncami riadkov a Base64 JPEG fotografiou.
@@ -412,3 +422,4 @@ Použite iba vtedy, keď chcete zahodiť všetky neskoršie lokálne zmeny.
 - `Priečinok musí obsahovať presne jeden VCF súbor` - odstráňte alebo presuňte duplicitný VCF zo vstupného priečinka.
 - `Priečinok musí obsahovať presne jednu fotografiu` - nechajte vo vstupnom priečinku iba jednu fotku.
 - GitHub token neplatný - spustite `gh auth login --hostname github.com --web --git-protocol https`.
+

@@ -36,6 +36,7 @@ $LogsDir = Join-Path $ProjectRoot 'logs'
 New-Item -ItemType Directory -Path $LogsDir -Force | Out-Null
 $LogFile = Join-Path $LogsDir ("WFM-Generator-{0}-{1}.log" -f (Get-Date -Format 'yyyyMMdd-HHmmss'), $PID)
 $script:PreviewServerProcess = $null
+$script:PhotoReviewServerProcess = $null
 $script:LastBrokerInfo = $null
 $script:LastOverrideFile = $null
 $script:LastOutputFolder = Join-Path $ProjectRoot 'dist'
@@ -1125,6 +1126,37 @@ function Start-LocalPreview {
     return $target
 }
 
+
+function Start-PhotoReviewServer {
+    param([string]$Folder)
+    if (-not $Folder -or -not (Test-Path -LiteralPath $Folder -PathType Container)) {
+        throw 'Priečinok s maklérmi neexistuje.'
+    }
+    if ($script:PhotoReviewServerProcess -and -not $script:PhotoReviewServerProcess.HasExited) {
+        try { $script:PhotoReviewServerProcess.Kill() } catch {}
+        $script:PhotoReviewServerProcess = $null
+    }
+    $node = Get-NodeExe
+    $serverScript = Join-Path $ProjectRoot 'scripts\photo-review-server.mjs'
+    if (-not (Test-Path -LiteralPath $serverScript -PathType Leaf)) { throw "Photo review server neexistuje: $serverScript" }
+    $reviewDir = Join-Path $ProjectRoot 'outputs\photo-review'
+    $readyDir = Join-Path $ProjectRoot 'work\photo-review-server'
+    New-Item -ItemType Directory -Force -Path $readyDir | Out-Null
+    $readyFile = Join-Path $readyDir ('ready-{0}.json' -f ([Guid]::NewGuid().ToString('N')))
+    $args = @($serverScript, '--folder', $Folder, '--review', $reviewDir, '--port', '4174', '--result-file', $readyFile)
+    $script:PhotoReviewServerProcess = Start-Process -FilePath $node -ArgumentList $args -WorkingDirectory $ProjectRoot -WindowStyle Hidden -PassThru
+    for ($i = 0; $i -lt 60; $i++) {
+        if ($script:PhotoReviewServerProcess.HasExited) { throw 'Photo review server sa ukončil pred spustením.' }
+        if (Test-Path -LiteralPath $readyFile -PathType Leaf) { break }
+        Start-Sleep -Milliseconds 500
+    }
+    if (-not (Test-Path -LiteralPath $readyFile -PathType Leaf)) { throw 'Photo review server nevytvoril ready súbor v časovom limite.' }
+    $ready = Get-Content -LiteralPath $readyFile -Raw | ConvertFrom-Json
+    if ($ready.status -ne 'PASS' -or -not $ready.url) { throw 'Photo review server nevrátil platnú localhost URL.' }
+    Invoke-HttpWait ([string]$ready.url)
+    Start-Process ([string]$ready.url)
+    return [string]$ready.url
+}
 function Start-Gui {
     Add-Type -AssemblyName System.Windows.Forms
     Add-Type -AssemblyName System.Drawing
@@ -1923,10 +1955,11 @@ function Start-Gui {
                 [void]$batchGrid.Rows.Add([string]$item.displayName, [string]$item.slug, [string]$item.status, [string]$item.recommendation, [string]$item.detail, [string]$item.currentPosition, [string]$item.suggestedPosition, [string]$item.mode, $confidence)
             }
             $batchSummary.Text = "Kalibrácia: $($calibration.total) | KEEP: $($calibration.keep) | AUTO_CHANGE: $($calibration.autoChange) | MANUAL_KEEP: $($calibration.manualKeep) | NEEDS_REVIEW: $($calibration.needsReview)"
+            $reviewUrl = Start-PhotoReviewServer $batchPath.Text
             if ($calibration.reviewFile -and (Test-Path -LiteralPath $calibration.reviewFile -PathType Leaf)) {
-                $status.Text = "PASS Kalibrácia fotografií dokončená. Review: $($calibration.reviewFile)"
+                $status.Text = "PASS Kalibrácia fotografií dokončená. Editor: $reviewUrl"
             } else {
-                $status.Text = 'PASS Kalibrácia fotografií dokončená.'
+                $status.Text = "PASS Kalibrácia fotografií dokončená. Editor: $reviewUrl"
             }
         } catch {
             $status.Text = "FAIL $($_.Exception.Message)"
@@ -2648,3 +2681,4 @@ try {
     }
     exit 1
 }
+
