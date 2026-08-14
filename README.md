@@ -114,6 +114,8 @@ Priečinok musí obsahovať:
 
 Voliteľne môže obsahovať `broker.json`, ktorý prepíše údaje načítané z VCF.
 
+Ak `broker.json` neobsahuje `photoPosition`, import spustí lokálne automatické centrovanie tváre a uloží navrhnutú hodnotu. Ak `broker.json` obsahuje ručnú hodnotu `photoPosition` alebo `photoPositionMode: "manual"`, ručný výrez má vždy prednosť a automatika ho neprepíše bez vedomej akcie používateľa.
+
 Príklad:
 
 ```text
@@ -298,6 +300,37 @@ Fotografiu uložte ako:
 `assets/brokers/<slug>/photo.jpg`
 
 Build ju prekopíruje do `dist/<slug>/photo.jpg`, použije v Open Graph a vloží do VCF. Placeholder sa nepoužíva; bez fotografie build zlyhá.
+
+### Automatické centrovanie tváre
+
+Fotografický výrez používa CSS:
+
+```css
+object-fit: cover;
+object-position: <photoPosition>;
+```
+
+Automatická detekcia beží lokálne cez Node helper `scripts/photo-crop.mjs` a knižnicu `sharp`; fotografie sa neodosielajú do cloudu. Bežný build detekciu nespúšťa, používa už uloženú hodnotu z JSON.
+
+Režimy:
+
+- `photoPositionMode: "auto"` - hodnota vznikla automatickým výpočtom.
+- `photoPositionMode: "manual"` - ručne nastavený výrez, automatika ho neprepíše.
+- `photoPositionMode: "needs_review"` - tvár sa nenašla alebo je fotografia nejednoznačná, treba ručnú kontrolu.
+
+CLI detekcia jednej fotografie:
+
+```powershell
+node scripts/photo-crop.mjs detect --photo "C:\cesta\photo.jpg"
+```
+
+Read-only kalibrácia všetkých vstupných priečinkov:
+
+```powershell
+node scripts/photo-crop.mjs calibrate --folder "C:\cesta\Makléri" --review outputs/photo-review
+```
+
+Výstup obsahuje `CURRENT` a `SUGGESTED` pre každého makléra a lokálny vizuálny report `outputs/photo-review/index.html`. Tento krok nemení `broker.json`; hodnoty sa zapisujú až po manuálnom schválení v samostatnej dátovej etape.
 
 ## VCF
 

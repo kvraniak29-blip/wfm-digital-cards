@@ -2,6 +2,7 @@ import fs from "node:fs/promises";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadCompany, parseArgs, slugify } from "./lib.mjs";
+import { analyzePhotoCrop } from "./photo-crop.mjs";
 import { parseVCard } from "./vcard-parser.mjs";
 
 const ignoredRootDirs = new Set([".git", ".github", "node_modules", "dist", "assets", "config", "data", "src", "scripts", "tests", "tools", "logs", "outputs", "_archive"]);
@@ -36,6 +37,11 @@ export async function inspectBrokerFolder(folderArg) {
   const company = await loadCompany();
   const displayName = overrides.displayName || parsed.displayName || folderName;
   const phoneE164 = overrides.phoneE164 || parsed.phoneE164;
+  const hasManualPhotoPosition = Boolean(overrides.photoPosition) || String(overrides.photoPositionMode || "").toLowerCase() === "manual";
+  const fallbackPhotoPosition = overrides.photoPosition || "50% 50%";
+  const photoCrop = hasManualPhotoPosition
+    ? { status: "MANUAL", photoPosition: fallbackPhotoPosition, photoPositionMode: "manual", confidence: null, message: "Používa sa manuálny výrez." }
+    : await analyzePhotoCrop(path.join(folder, photos[0]), { fallback: fallbackPhotoPosition });
   return {
     folder,
     folderName,
@@ -54,7 +60,9 @@ export async function inspectBrokerFolder(folderArg) {
       email: overrides.email || parsed.email,
       website: overrides.website || parsed.website || company.website,
       whatsapp: overrides.whatsapp || parsed.whatsapp || (phoneE164 ? `https://wa.me/${phoneE164.replace("+", "")}` : ""),
-      photoPosition: overrides.photoPosition || "50% 50%",
+      photoPosition: hasManualPhotoPosition ? fallbackPhotoPosition : photoCrop.photoPosition,
+      photoPositionMode: hasManualPhotoPosition ? "manual" : photoCrop.photoPositionMode,
+      photoCrop,
       social: {
         facebook: overrides.social?.facebook ?? (parsed.facebook || company.facebook || null),
         instagram: overrides.social?.instagram ?? (parsed.instagram || company.instagram || null)
